@@ -8,6 +8,8 @@ import android.graphics.drawable.ColorDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
@@ -19,6 +21,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class iOSKeyboardService extends InputMethodService
         implements LiquidGlassKeyboardView.OnKeyboardActionListener {
@@ -27,6 +31,10 @@ public class iOSKeyboardService extends InputMethodService
     private AudioManager audioManager;
     private ClipboardManager clipboardManager;
     private final List<String> clipboardHistory = new ArrayList<>();
+    private final StringBuilder wordBuffer = new StringBuilder();
+    private final ExecutorService audioExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
     private boolean isTelexMode = true;
     private long lastSpaceTime = 0L;
 
@@ -48,6 +56,7 @@ public class iOSKeyboardService extends InputMethodService
         if (clipboardManager != null) {
             clipboardManager.removePrimaryClipChangedListener(clipListener);
         }
+        audioExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -92,7 +101,8 @@ public class iOSKeyboardService extends InputMethodService
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
-        captureCurrentClip();
+        wordBuffer.setLength(0);
+        mainHandler.post(this::captureCurrentClip);
         if (keyboardView == null || info == null) return;
 
         int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
@@ -125,13 +135,21 @@ public class iOSKeyboardService extends InputMethodService
     }
 
     @Override
+    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
+                                  int candidatesStart, int candidatesEnd) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
+        if (newSelStart != newSelEnd || Math.abs(newSelStart - oldSelStart) > 2) {
+            wordBuffer.setLength(0);
+        }
+    }
+
+    @Override
     public void onKeyCommit(String text) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
 
-        playClick(AudioManager.FX_KEYPRESS_STANDARD);
-
         if (" ".equals(text)) {
+            wordBuffer.setLength(0);
             long now = System.currentTimeMillis();
             if (now - lastSpaceTime < 350) {
                 CharSequence before = ic.getTextBeforeCursor(2, 0);
@@ -141,6 +159,7 @@ public class iOSKeyboardService extends InputMethodService
                     ic.deleteSurroundingText(1, 0);
                     ic.commitText(". ", 1);
                     lastSpaceTime = 0L;
+                    playClick(AudioManager.FX_KEYPRESS_SPACEBAR);
                     updateAutoShift();
                     return;
                 }
@@ -152,21 +171,32 @@ public class iOSKeyboardService extends InputMethodService
             return;
         }
 
+        playClick(AudioManager.FX_KEYPRESS_STANDARD);
+
         if (isTelexMode && text.length() == 1 && Character.isLetter(text.charAt(0))) {
-            CharSequence beforeSeq = ic.getTextBeforeCursor(16, 0);
-            String before = beforeSeq != null ? beforeSeq.toString() : "";
-            String currentWord = extractTrailingWord(before);
-            if (!currentWord.isEmpty()) {
+            if (wordBuffer.length() == 0) {
+                CharSequence beforeSeq = ic.getTextBeforeCursor(12, 0);
+                if (beforeSeq != null) {
+                    wordBuffer.append(extractTrailingWord(beforeSeq.toString()));
+                }
+            }
+            if (wordBuffer.length() > 0) {
+                String currentWord = wordBuffer.toString();
                 String transformed = TelexEngine.apply(currentWord, text.charAt(0));
                 if (transformed != null) {
                     ic.deleteSurroundingText(currentWord.length(), 0);
                     ic.commitText(transformed, 1);
-                    updateAutoShift();
+                    wordBuffer.setLength(0);
+                    wordBuffer.append(transformed);
                     return;
                 }
             }
+            wordBuffer.append(text);
+            ic.commitText(text, 1);
+            return;
         }
 
+        wordBuffer.setLength(0);
         ic.commitText(text, 1);
         updateAutoShift();
     }
@@ -174,6 +204,7 @@ public class iOSKeyboardService extends InputMethodService
     @Override
     public void onToggleTelex(boolean telex) {
         this.isTelexMode = telex;
+        wordBuffer.setLength(0);
     }
 
     @Override
@@ -198,13 +229,16 @@ public class iOSKeyboardService extends InputMethodService
         if (ic == null) return;
 
         playClick(AudioManager.FX_KEYPRESS_DELETE);
+        if (wordBuffer.length() > 0) {
+            wordBuffer.deleteCharAt(wordBuffer.length() - 1);
+        }
         CharSequence selected = ic.getSelectedText(0);
         if (selected != null && selected.length() > 0) {
+            wordBuffer.setLength(0);
             ic.commitText("", 1);
         } else {
             ic.deleteSurroundingText(1, 0);
         }
-        updateAutoShift();
     }
 
     @Override
@@ -212,6 +246,7 @@ public class iOSKeyboardService extends InputMethodService
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
 
+        wordBuffer.setLength(0);
         playClick(AudioManager.FX_KEYPRESS_RETURN);
         EditorInfo info = getCurrentInputEditorInfo();
         if (info != null && (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0) {
@@ -241,6 +276,7 @@ public class iOSKeyboardService extends InputMethodService
     public void onMoveCursor(int delta) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || delta == 0) return;
+        wordBuffer.setLength(0);
         int keyCode = delta < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
         int steps = Math.abs(delta);
         for (int i = 0; i < steps; i++) {
@@ -260,10 +296,12 @@ public class iOSKeyboardService extends InputMethodService
 
     private void playClick(int fx) {
         if (audioManager != null) {
-            try {
-                audioManager.playSoundEffect(fx, 0.35f);
-            } catch (Exception ignored) {
-            }
+            audioExecutor.execute(() -> {
+                try {
+                    audioManager.playSoundEffect(fx, 0.35f);
+                } catch (Exception ignored) {
+                }
+            });
         }
     }
 
@@ -289,7 +327,6 @@ public class iOSKeyboardService extends InputMethodService
             int len = word.length();
             if (len == 0) return null;
 
-            // 1. dd -> đ
             if (low == 'd') {
                 char last = word.charAt(len - 1);
                 if (last == 'd') return word.substring(0, len - 1) + 'đ';
@@ -297,7 +334,6 @@ public class iOSKeyboardService extends InputMethodService
                 return null;
             }
 
-            // 2. Vowel hat/breve/horn: aa->â, aw->ă, ee->ê, oo->ô, ow->ơ, uw->ư
             if (low == 'a' || low == 'e' || low == 'o' || low == 'w') {
                 for (int i = len - 1; i >= 0; i--) {
                     char c = word.charAt(i);
@@ -323,7 +359,6 @@ public class iOSKeyboardService extends InputMethodService
                 }
             }
 
-            // 3. Tone marks: s=1, f=2, r=3, x=4, j=5, z=0
             int targetTone = -1;
             if (low == 's') targetTone = 1;
             else if (low == 'f') targetTone = 2;
@@ -340,7 +375,6 @@ public class iOSKeyboardService extends InputMethodService
                     char lc = Character.toLowerCase(c);
                     int currentTone = getToneIndex(lc);
                     if (targetTone != 0 && currentTone == targetTone) {
-                        // Double press tone key reverts tone & appends key
                         char cleared = applyTone(getBaseChar(lc), 0);
                         if (upper) cleared = Character.toUpperCase(cleared);
                         return word.substring(0, vowelIdx) + cleared + word.substring(vowelIdx + 1) + key;
@@ -358,7 +392,6 @@ public class iOSKeyboardService extends InputMethodService
             for (int i = 0; i < word.length(); i++) {
                 char lc = Character.toLowerCase(word.charAt(i));
                 if (getBaseChar(lc) != 0) {
-                    // Skip 'u' in "qu..." and 'i' in "gi..." when followed by another vowel
                     if (lc == 'u' && i > 0 && Character.toLowerCase(word.charAt(i - 1)) == 'q'
                             && i + 1 < word.length() && getBaseChar(Character.toLowerCase(word.charAt(i + 1))) != 0) {
                         continue;
@@ -373,7 +406,6 @@ public class iOSKeyboardService extends InputMethodService
             if (vowelPositions.isEmpty()) return -1;
             if (vowelPositions.size() == 1) return vowelPositions.get(0);
 
-            // Prefer modified vowels (â, ă, ê, ô, ơ, ư)
             for (int pos : vowelPositions) {
                 char base = getBaseChar(Character.toLowerCase(word.charAt(pos)));
                 if (base == 'â' || base == 'ă' || base == 'ê' || base == 'ô' || base == 'ơ' || base == 'ư') {
