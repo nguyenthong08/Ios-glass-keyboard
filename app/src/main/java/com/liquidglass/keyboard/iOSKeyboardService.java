@@ -1,5 +1,7 @@
 package com.liquidglass.keyboard;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
@@ -10,35 +12,79 @@ import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 public class iOSKeyboardService extends InputMethodService
         implements LiquidGlassKeyboardView.OnKeyboardActionListener {
 
     private LiquidGlassKeyboardView keyboardView;
     private AudioManager audioManager;
+    private ClipboardManager clipboardManager;
+    private final List<String> clipboardHistory = new ArrayList<>();
+    private boolean isTelexMode = true;
     private long lastSpaceTime = 0L;
+
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = this::captureCurrentClip;
 
     @Override
     public void onCreate() {
         super.onCreate();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboardManager != null) {
+            clipboardManager.addPrimaryClipChangedListener(clipListener);
+            captureCurrentClip();
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        if (clipboardManager != null) {
+            clipboardManager.removePrimaryClipChangedListener(clipListener);
+        }
+        super.onDestroy();
+    }
+
+    private void captureCurrentClip() {
+        if (clipboardManager == null || !clipboardManager.hasPrimaryClip()) return;
+        try {
+            ClipData clip = clipboardManager.getPrimaryClip();
+            if (clip != null && clip.getItemCount() > 0) {
+                CharSequence text = clip.getItemAt(0).coerceToText(this);
+                if (text != null) {
+                    String s = text.toString().trim();
+                    if (!s.isEmpty()) {
+                        clipboardHistory.remove(s);
+                        clipboardHistory.add(0, s);
+                        if (clipboardHistory.size() > 15) {
+                            clipboardHistory.remove(clipboardHistory.size() - 1);
+                        }
+                        if (keyboardView != null) {
+                            keyboardView.setClipboardHistory(clipboardHistory);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
     public View onCreateInputView() {
         keyboardView = new LiquidGlassKeyboardView(this);
         keyboardView.setOnKeyboardActionListener(this);
+        keyboardView.setTelexMode(isTelexMode);
+        keyboardView.setClipboardHistory(clipboardHistory);
 
         Window window = getWindow() != null ? getWindow().getWindow() : null;
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                window.getAttributes().setBlurBehindRadius(48);
-            }
         }
         return keyboardView;
     }
@@ -46,6 +92,7 @@ public class iOSKeyboardService extends InputMethodService
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        captureCurrentClip();
         if (keyboardView == null || info == null) return;
 
         int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
@@ -69,7 +116,6 @@ public class iOSKeyboardService extends InputMethodService
         }
         keyboardView.setReturnLabel(returnLabel);
 
-        // Auto-capitalize at start of sentence like iOS
         InputConnection ic = getCurrentInputConnection();
         boolean shouldCap = false;
         if (ic != null && info.inputType != InputType.TYPE_NULL) {
@@ -101,10 +147,49 @@ public class iOSKeyboardService extends InputMethodService
             }
             lastSpaceTime = now;
             playClick(AudioManager.FX_KEYPRESS_SPACEBAR);
+            ic.commitText(" ", 1);
+            updateAutoShift();
+            return;
+        }
+
+        if (isTelexMode && text.length() == 1 && Character.isLetter(text.charAt(0))) {
+            CharSequence beforeSeq = ic.getTextBeforeCursor(16, 0);
+            String before = beforeSeq != null ? beforeSeq.toString() : "";
+            String currentWord = extractTrailingWord(before);
+            if (!currentWord.isEmpty()) {
+                String transformed = TelexEngine.apply(currentWord, text.charAt(0));
+                if (transformed != null) {
+                    ic.deleteSurroundingText(currentWord.length(), 0);
+                    ic.commitText(transformed, 1);
+                    updateAutoShift();
+                    return;
+                }
+            }
         }
 
         ic.commitText(text, 1);
         updateAutoShift();
+    }
+
+    @Override
+    public void onToggleTelex(boolean telex) {
+        this.isTelexMode = telex;
+    }
+
+    @Override
+    public void onClearClipboard() {
+        clipboardHistory.clear();
+        if (keyboardView != null) {
+            keyboardView.setClipboardHistory(clipboardHistory);
+        }
+    }
+
+    private String extractTrailingWord(String text) {
+        int i = text.length() - 1;
+        while (i >= 0 && Character.isLetter(text.charAt(i))) {
+            i--;
+        }
+        return text.substring(i + 1);
     }
 
     @Override
@@ -179,6 +264,150 @@ public class iOSKeyboardService extends InputMethodService
                 audioManager.playSoundEffect(fx, 0.35f);
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    static class TelexEngine {
+        private static final Map<Character, String> TONE_TABLE = new LinkedHashMap<>();
+        static {
+            TONE_TABLE.put('a', "aáàảãạ");
+            TONE_TABLE.put('ă', "ăắằẳẵặ");
+            TONE_TABLE.put('â', "âấầẩẫậ");
+            TONE_TABLE.put('e', "eéèẻẽẹ");
+            TONE_TABLE.put('ê', "êếềểễệ");
+            TONE_TABLE.put('i', "iíìỉĩị");
+            TONE_TABLE.put('o', "oóòỏõọ");
+            TONE_TABLE.put('ô', "ôốồổỗộ");
+            TONE_TABLE.put('ơ', "ơớờởỡợ");
+            TONE_TABLE.put('u', "uúùủũụ");
+            TONE_TABLE.put('ư', "ưứừửữự");
+            TONE_TABLE.put('y', "yýỳỷỹỵ");
+        }
+
+        static String apply(String word, char key) {
+            char low = Character.toLowerCase(key);
+            int len = word.length();
+            if (len == 0) return null;
+
+            // 1. dd -> đ
+            if (low == 'd') {
+                char last = word.charAt(len - 1);
+                if (last == 'd') return word.substring(0, len - 1) + 'đ';
+                if (last == 'D') return word.substring(0, len - 1) + 'Đ';
+                return null;
+            }
+
+            // 2. Vowel hat/breve/horn: aa->â, aw->ă, ee->ê, oo->ô, ow->ơ, uw->ư
+            if (low == 'a' || low == 'e' || low == 'o' || low == 'w') {
+                for (int i = len - 1; i >= 0; i--) {
+                    char c = word.charAt(i);
+                    boolean upper = Character.isUpperCase(c);
+                    char base = getBaseChar(Character.toLowerCase(c));
+                    int tone = getToneIndex(Character.toLowerCase(c));
+                    char nextChar = 0;
+                    if (low == 'a' && base == 'a') nextChar = 'â';
+                    else if (low == 'e' && base == 'e') nextChar = 'ê';
+                    else if (low == 'o' && base == 'o') nextChar = 'ô';
+                    else if (low == 'w' && base == 'a') nextChar = 'ă';
+                    else if (low == 'w' && base == 'o') nextChar = 'ơ';
+                    else if (low == 'w' && base == 'u') nextChar = 'ư';
+
+                    if (nextChar != 0 && Character.toLowerCase(c) != nextChar) {
+                        char replaced = applyTone(nextChar, tone);
+                        if (upper) replaced = Character.toUpperCase(replaced);
+                        return word.substring(0, i) + replaced + word.substring(i + 1);
+                    }
+                }
+                if (low == 'w') {
+                    return word + (Character.isUpperCase(key) ? 'Ư' : 'ư');
+                }
+            }
+
+            // 3. Tone marks: s=1, f=2, r=3, x=4, j=5, z=0
+            int targetTone = -1;
+            if (low == 's') targetTone = 1;
+            else if (low == 'f') targetTone = 2;
+            else if (low == 'r') targetTone = 3;
+            else if (low == 'x') targetTone = 4;
+            else if (low == 'j') targetTone = 5;
+            else if (low == 'z') targetTone = 0;
+
+            if (targetTone != -1) {
+                int vowelIdx = findToneTargetIndex(word);
+                if (vowelIdx != -1) {
+                    char c = word.charAt(vowelIdx);
+                    boolean upper = Character.isUpperCase(c);
+                    char lc = Character.toLowerCase(c);
+                    int currentTone = getToneIndex(lc);
+                    if (targetTone != 0 && currentTone == targetTone) {
+                        // Double press tone key reverts tone & appends key
+                        char cleared = applyTone(getBaseChar(lc), 0);
+                        if (upper) cleared = Character.toUpperCase(cleared);
+                        return word.substring(0, vowelIdx) + cleared + word.substring(vowelIdx + 1) + key;
+                    }
+                    char accented = applyTone(getBaseChar(lc), targetTone);
+                    if (upper) accented = Character.toUpperCase(accented);
+                    return word.substring(0, vowelIdx) + accented + word.substring(vowelIdx + 1);
+                }
+            }
+            return null;
+        }
+
+        private static int findToneTargetIndex(String word) {
+            List<Integer> vowelPositions = new ArrayList<>();
+            for (int i = 0; i < word.length(); i++) {
+                char lc = Character.toLowerCase(word.charAt(i));
+                if (getBaseChar(lc) != 0) {
+                    // Skip 'u' in "qu..." and 'i' in "gi..." when followed by another vowel
+                    if (lc == 'u' && i > 0 && Character.toLowerCase(word.charAt(i - 1)) == 'q'
+                            && i + 1 < word.length() && getBaseChar(Character.toLowerCase(word.charAt(i + 1))) != 0) {
+                        continue;
+                    }
+                    if (lc == 'i' && i > 0 && Character.toLowerCase(word.charAt(i - 1)) == 'g'
+                            && i + 1 < word.length() && getBaseChar(Character.toLowerCase(word.charAt(i + 1))) != 0) {
+                        continue;
+                    }
+                    vowelPositions.add(i);
+                }
+            }
+            if (vowelPositions.isEmpty()) return -1;
+            if (vowelPositions.size() == 1) return vowelPositions.get(0);
+
+            // Prefer modified vowels (â, ă, ê, ô, ơ, ư)
+            for (int pos : vowelPositions) {
+                char base = getBaseChar(Character.toLowerCase(word.charAt(pos)));
+                if (base == 'â' || base == 'ă' || base == 'ê' || base == 'ô' || base == 'ơ' || base == 'ư') {
+                    return pos;
+                }
+            }
+            int lastPos = vowelPositions.get(vowelPositions.size() - 1);
+            if (lastPos == word.length() - 1 && vowelPositions.size() == 2) {
+                return vowelPositions.get(0);
+            }
+            return vowelPositions.get(vowelPositions.size() - 1);
+        }
+
+        private static char getBaseChar(char c) {
+            for (Map.Entry<Character, String> e : TONE_TABLE.entrySet()) {
+                if (e.getValue().indexOf(c) >= 0) return e.getKey();
+            }
+            return 0;
+        }
+
+        private static int getToneIndex(char c) {
+            for (String group : TONE_TABLE.values()) {
+                int idx = group.indexOf(c);
+                if (idx >= 0) return idx;
+            }
+            return 0;
+        }
+
+        private static char applyTone(char base, int tone) {
+            String group = TONE_TABLE.get(base);
+            if (group != null && tone >= 0 && tone < group.length()) {
+                return group.charAt(tone);
+            }
+            return base;
         }
     }
 }

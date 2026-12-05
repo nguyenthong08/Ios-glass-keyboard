@@ -30,7 +30,13 @@ public class LiquidGlassKeyboardView extends View {
         void onReturn();
         void onGlobe();
         void onMoveCursor(int delta);
+        void onToggleTelex(boolean isTelex);
+        void onClearClipboard();
     }
+
+    private static final int MODE_KEYBOARD = 0;
+    private static final int MODE_EMOJI = 1;
+    private static final int MODE_CLIPBOARD = 2;
 
     private static final int LAYER_ALPHA = 0;
     private static final int LAYER_NUM = 1;
@@ -61,6 +67,14 @@ public class LiquidGlassKeyboardView extends View {
             {"ABC", "GLOBE", "SPACE", "RETURN"}
     };
 
+    private static final String[] EMOJI_STICKERS = {
+            "😂", "❤️", "😭", "🥰", "👍", "🔥", "✨",
+            "🙏", "😎", "🤔", "🥺", "🎉", "💯", "👀",
+            "🤣", "😘", "🥳", "😴", "🫶", "💔", "👏",
+            "😮", "😡", "🤩", "😇", "🤗", "🤭", "💀",
+            "(づ｡◕‿‿◕｡)づ", "¯\\_(ツ)_/¯", "(つ✧ω✧)つ", "(｡♥‿♥｡)"
+    };
+
     private static final Map<String, String[]> ACCENTS = new HashMap<>();
     static {
         ACCENTS.put("a", new String[]{"a", "á", "à", "ả", "ã", "ạ", "â", "ă"});
@@ -78,11 +92,17 @@ public class LiquidGlassKeyboardView extends View {
         boolean isSpecial;
     }
 
+    private final List<KeyRect> toolbarButtons = new ArrayList<>();
     private final List<KeyRect> keys = new ArrayList<>();
+    private final List<KeyRect> panelItems = new ArrayList<>();
+    private List<String> clipboardHistory = new ArrayList<>();
+
     private OnKeyboardActionListener listener;
 
+    private int viewMode = MODE_KEYBOARD;
     private int currentLayer = LAYER_ALPHA;
     private int shiftState = SHIFT_OFF;
+    private boolean isTelexMode = true;
     private long lastShiftTime = 0L;
     private String returnLabel = "return";
 
@@ -109,7 +129,7 @@ public class LiquidGlassKeyboardView extends View {
     private final Runnable longPressRunnable = new Runnable() {
         @Override
         public void run() {
-            if (pressedKey == null) return;
+            if (pressedKey == null || viewMode != MODE_KEYBOARD) return;
             if ("SPACE".equals(pressedKey.code)) {
                 spaceTrackpadMode = true;
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -208,6 +228,19 @@ public class LiquidGlassKeyboardView extends View {
         invalidate();
     }
 
+    public void setTelexMode(boolean telex) {
+        this.isTelexMode = telex;
+        invalidate();
+    }
+
+    public void setClipboardHistory(List<String> history) {
+        this.clipboardHistory = history != null ? new ArrayList<>(history) : new ArrayList<>();
+        if (viewMode == MODE_CLIPBOARD && getWidth() > 0 && getHeight() > 0) {
+            layoutPanels(getWidth(), getHeight());
+        }
+        invalidate();
+    }
+
     public void setAutoShift(boolean cap) {
         if (shiftState != SHIFT_CAPS) {
             shiftState = cap ? SHIFT_ONCE : SHIFT_OFF;
@@ -218,14 +251,39 @@ public class LiquidGlassKeyboardView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int width = MeasureSpec.getSize(widthMeasureSpec);
-        int height = Math.round(256 * density);
+        int height = Math.round(296 * density);
         setMeasuredDimension(width, height);
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        layoutAll(w, h);
+    }
+
+    private void layoutAll(int w, int h) {
+        layoutToolbar(w);
         layoutKeys(w, h);
+        layoutPanels(w, h);
+    }
+
+    private void layoutToolbar(int w) {
+        toolbarButtons.clear();
+        float padX = 10f * density;
+        float top = 8f * density;
+        float barH = 30f * density;
+        float gap = 8f * density;
+        float btnW = (w - padX * 2 - gap * 2) / 3f;
+
+        String[] ids = {"BTN_EMOJI", "BTN_CLIP", "BTN_LANG"};
+        for (int i = 0; i < 3; i++) {
+            KeyRect kr = new KeyRect();
+            kr.code = ids[i];
+            kr.isSpecial = true;
+            float left = padX + i * (btnW + gap);
+            kr.rect.set(left, top, left + btnW, top + barH);
+            toolbarButtons.add(kr);
+        }
     }
 
     private void layoutKeys(int w, int h) {
@@ -234,7 +292,7 @@ public class LiquidGlassKeyboardView extends View {
                 : (currentLayer == LAYER_NUM ? NUM_ROWS : SYM_ROWS);
 
         float sidePad = 4f * density;
-        float topPad = 10f * density;
+        float topPad = 46f * density;
         float bottomPad = 12f * density;
         float rowGap = 10f * density;
         float keyGap = 5.5f * density;
@@ -291,6 +349,82 @@ public class LiquidGlassKeyboardView extends View {
         }
     }
 
+    private void layoutPanels(int w, int h) {
+        panelItems.clear();
+        float topPad = 48f * density;
+        float bottomPad = 12f * density;
+        float sidePad = 8f * density;
+        float footerH = 40f * density;
+
+        if (viewMode == MODE_EMOJI) {
+            float gridH = h - topPad - bottomPad - footerH - 8f * density;
+            int cols = 7;
+            int rows = 4;
+            float gap = 5f * density;
+            float cellW = (w - sidePad * 2 - gap * (cols - 1)) / cols;
+            float cellH = (gridH - gap * (rows - 1)) / rows;
+            for (int i = 0; i < 28; i++) {
+                int r = i / cols;
+                int c = i % cols;
+                KeyRect kr = new KeyRect();
+                kr.code = EMOJI_STICKERS[i];
+                float x = sidePad + c * (cellW + gap);
+                float y = topPad + r * (cellH + gap);
+                kr.rect.set(x, y, x + cellW, y + cellH);
+                panelItems.add(kr);
+            }
+            // Sticker row (4 kaomoji stickers) + ABC & DEL
+            float fy = h - bottomPad - footerH;
+            float abcW = 64f * density;
+            float delW = 64f * density;
+            float stickerArea = w - sidePad * 2 - abcW - delW - gap * 5;
+            float sw = stickerArea / 4f;
+            KeyRect abc = new KeyRect();
+            abc.code = "BACK_ABC";
+            abc.isSpecial = true;
+            abc.rect.set(sidePad, fy, sidePad + abcW, fy + footerH);
+            panelItems.add(abc);
+
+            for (int s = 0; s < 4; s++) {
+                KeyRect st = new KeyRect();
+                st.code = EMOJI_STICKERS[28 + s];
+                float sx = sidePad + abcW + gap + s * (sw + gap);
+                st.rect.set(sx, fy, sx + sw, fy + footerH);
+                panelItems.add(st);
+            }
+
+            KeyRect del = new KeyRect();
+            del.code = "DEL";
+            del.isSpecial = true;
+            del.rect.set(w - sidePad - delW, fy, w - sidePad, fy + footerH);
+            panelItems.add(del);
+        } else if (viewMode == MODE_CLIPBOARD) {
+            float listH = h - topPad - bottomPad - footerH - 8f * density;
+            int maxShow = Math.min(4, clipboardHistory.size());
+            float gap = 6f * density;
+            float itemH = (listH - gap * 3) / 4f;
+            for (int i = 0; i < maxShow; i++) {
+                KeyRect kr = new KeyRect();
+                kr.code = "CLIP_" + i;
+                float y = topPad + i * (itemH + gap);
+                kr.rect.set(sidePad, y, w - sidePad, y + itemH);
+                panelItems.add(kr);
+            }
+            float fy = h - bottomPad - footerH;
+            KeyRect abc = new KeyRect();
+            abc.code = "BACK_ABC";
+            abc.isSpecial = true;
+            abc.rect.set(sidePad, fy, sidePad + 90f * density, fy + footerH);
+            panelItems.add(abc);
+
+            KeyRect clr = new KeyRect();
+            clr.code = "CLEAR_CLIP";
+            clr.isSpecial = true;
+            clr.rect.set(w - sidePad - 110f * density, fy, w - sidePad, fy + footerH);
+            panelItems.add(clr);
+        }
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -298,8 +432,8 @@ public class LiquidGlassKeyboardView extends View {
         int h = getHeight();
         float containerRadius = 24f * density;
 
-        int topBg = isDarkMode ? Color.argb(210, 28, 30, 36) : Color.argb(208, 226, 232, 242);
-        int botBg = isDarkMode ? Color.argb(228, 16, 18, 22) : Color.argb(225, 206, 214, 228);
+        int topBg = isDarkMode ? Color.argb(215, 28, 30, 36) : Color.argb(215, 226, 232, 242);
+        int botBg = isDarkMode ? Color.argb(232, 16, 18, 22) : Color.argb(230, 206, 214, 228);
         bgPaint.setShader(new LinearGradient(0, 0, 0, h, topBg, botBg, Shader.TileMode.CLAMP));
         canvas.drawRoundRect(new RectF(0, 0, w, h), containerRadius, containerRadius, bgPaint);
 
@@ -308,22 +442,116 @@ public class LiquidGlassKeyboardView extends View {
                 Color.TRANSPARENT, Shader.TileMode.CLAMP));
         canvas.drawRoundRect(new RectF(1, 1, w - 1, h - 1), containerRadius, containerRadius, keySpecularPaint);
 
-        float keyRadius = 11f * density;
-        for (KeyRect kr : keys) {
-            drawLiquidGlassKey(canvas, kr, keyRadius, kr == pressedKey);
-        }
+        drawToolbar(canvas);
 
-        if (pressedKey != null && touchX >= 0 && touchY >= 0) {
-            glowPaint.setShader(new RadialGradient(touchX, touchY, 56f * density,
-                    isDarkMode ? Color.argb(55, 255, 255, 255) : Color.argb(80, 255, 255, 255),
-                    Color.TRANSPARENT, Shader.TileMode.CLAMP));
-            canvas.drawCircle(touchX, touchY, 56f * density, glowPaint);
+        if (viewMode == MODE_KEYBOARD) {
+            float keyRadius = 11f * density;
+            for (KeyRect kr : keys) {
+                drawLiquidGlassKey(canvas, kr, keyRadius, kr == pressedKey);
+            }
+            if (pressedKey != null && touchX >= 0 && touchY >= 0) {
+                glowPaint.setShader(new RadialGradient(touchX, touchY, 56f * density,
+                        isDarkMode ? Color.argb(55, 255, 255, 255) : Color.argb(80, 255, 255, 255),
+                        Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                canvas.drawCircle(touchX, touchY, 56f * density, glowPaint);
+            }
+            if (activeAccents != null && activeAccents.length > 0) {
+                drawAccentPopup(canvas);
+            } else if (pressedKey != null && !pressedKey.isSpecial && !"SPACE".equals(pressedKey.code)) {
+                drawKeyPreviewBubble(canvas, pressedKey);
+            }
+        } else if (viewMode == MODE_EMOJI) {
+            drawEmojiPanel(canvas);
+        } else if (viewMode == MODE_CLIPBOARD) {
+            drawClipboardPanel(canvas);
         }
+    }
 
-        if (activeAccents != null && activeAccents.length > 0) {
-            drawAccentPopup(canvas);
-        } else if (pressedKey != null && !pressedKey.isSpecial && !"SPACE".equals(pressedKey.code)) {
-            drawKeyPreviewBubble(canvas, pressedKey);
+    private void drawToolbar(Canvas canvas) {
+        for (KeyRect tb : toolbarButtons) {
+            boolean active = ("BTN_EMOJI".equals(tb.code) && viewMode == MODE_EMOJI)
+                    || ("BTN_CLIP".equals(tb.code) && viewMode == MODE_CLIPBOARD);
+            int fillTop = active
+                    ? Color.argb(225, 10, 132, 255)
+                    : (isDarkMode ? Color.argb(135, 72, 76, 86) : Color.argb(190, 255, 255, 255));
+            int fillBot = active
+                    ? Color.argb(235, 0, 108, 240)
+                    : (isDarkMode ? Color.argb(120, 54, 57, 66) : Color.argb(165, 232, 238, 248));
+            keyFillPaint.setShader(new LinearGradient(tb.rect.left, tb.rect.top, tb.rect.left, tb.rect.bottom,
+                    fillTop, fillBot, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(tb.rect, 15f * density, 15f * density, keyFillPaint);
+
+            keySpecularPaint.setShader(new LinearGradient(tb.rect.left, tb.rect.top, tb.rect.right, tb.rect.bottom,
+                    isDarkMode ? Color.argb(95, 255, 255, 255) : Color.argb(220, 255, 255, 255),
+                    Color.argb(25, 255, 255, 255), Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(tb.rect, 15f * density, 15f * density, keySpecularPaint);
+
+            String label;
+            if ("BTN_EMOJI".equals(tb.code)) label = "😊 Sticker";
+            else if ("BTN_CLIP".equals(tb.code)) label = "📋 Clipboard";
+            else label = isTelexMode ? "VN • Telex" : "EN • US";
+
+            textPaint.setTypeface(sfMediumTypeface);
+            textPaint.setTextSize(12.5f * density);
+            textPaint.setColor(active ? Color.WHITE : (isDarkMode ? Color.rgb(240, 242, 248) : Color.rgb(22, 24, 30)));
+            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            canvas.drawText(label, tb.rect.centerX(), tb.rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint);
+        }
+    }
+
+    private void drawEmojiPanel(Canvas canvas) {
+        for (KeyRect kr : panelItems) {
+            if ("BACK_ABC".equals(kr.code) || "DEL".equals(kr.code)) {
+                drawLiquidGlassKey(canvas, kr, 11f * density, kr == pressedKey);
+            } else {
+                boolean isPressed = (kr == pressedKey);
+                keyFillPaint.setShader(new LinearGradient(kr.rect.left, kr.rect.top, kr.rect.left, kr.rect.bottom,
+                        isPressed ? Color.argb(200, 140, 145, 160) : (isDarkMode ? Color.argb(120, 72, 76, 86) : Color.argb(190, 255, 255, 255)),
+                        isDarkMode ? Color.argb(100, 54, 57, 66) : Color.argb(165, 236, 240, 248),
+                        Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(kr.rect, 10f * density, 10f * density, keyFillPaint);
+
+                textPaint.setTypeface(sfRegularTypeface);
+                textPaint.setTextSize(kr.code.length() > 3 ? 10.5f * density : 22f * density);
+                textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(20, 22, 28));
+                Paint.FontMetrics fm = textPaint.getFontMetrics();
+                canvas.drawText(kr.code, kr.rect.centerX(), kr.rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint);
+            }
+        }
+    }
+
+    private void drawClipboardPanel(Canvas canvas) {
+        if (clipboardHistory.isEmpty()) {
+            textPaint.setTypeface(sfRegularTypeface);
+            textPaint.setTextSize(14f * density);
+            textPaint.setColor(isDarkMode ? Color.argb(180, 220, 224, 232) : Color.argb(180, 40, 44, 52));
+            canvas.drawText("Chưa có nội dung sao chép gần đây", getWidth() / 2f, getHeight() / 2f, textPaint);
+        }
+        for (KeyRect kr : panelItems) {
+            if ("BACK_ABC".equals(kr.code) || "CLEAR_CLIP".equals(kr.code)) {
+                drawLiquidGlassKey(canvas, kr, 11f * density, kr == pressedKey);
+            } else if (kr.code.startsWith("CLIP_")) {
+                int idx = Integer.parseInt(kr.code.substring(5));
+                String text = idx < clipboardHistory.size() ? clipboardHistory.get(idx) : "";
+                if (text.length() > 38) text = text.substring(0, 38) + "...";
+
+                keyFillPaint.setShader(new LinearGradient(kr.rect.left, kr.rect.top, kr.rect.left, kr.rect.bottom,
+                        isDarkMode ? Color.argb(145, 78, 82, 94) : Color.argb(215, 255, 255, 255),
+                        isDarkMode ? Color.argb(125, 58, 62, 72) : Color.argb(190, 236, 240, 248),
+                        Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(kr.rect, 11f * density, 11f * density, keyFillPaint);
+
+                keySpecularPaint.setShader(new LinearGradient(kr.rect.left, kr.rect.top, kr.rect.right, kr.rect.bottom,
+                        isDarkMode ? Color.argb(95, 255, 255, 255) : Color.argb(220, 255, 255, 255),
+                        Color.argb(25, 255, 255, 255), Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(kr.rect, 11f * density, 11f * density, keySpecularPaint);
+
+                textPaint.setTypeface(sfRegularTypeface);
+                textPaint.setTextSize(14f * density);
+                textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(20, 22, 28));
+                Paint.FontMetrics fm = textPaint.getFontMetrics();
+                canvas.drawText(text, kr.rect.centerX(), kr.rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint);
+            }
         }
     }
 
@@ -399,7 +627,7 @@ public class LiquidGlassKeyboardView extends View {
 
         if (isWord || "SPACE".equals(kr.code)) {
             textPaint.setTypeface(sfMediumTypeface);
-            textPaint.setTextSize(15.5f * density);
+            textPaint.setTextSize(15f * density);
             textPaint.setLetterSpacing(-0.02f);
         } else if (isLowerAlpha) {
             textPaint.setTypeface(sfLightTypeface);
@@ -523,9 +751,14 @@ public class LiquidGlassKeyboardView extends View {
     private String getDisplayLabel(String code) {
         switch (code) {
             case "SPACE":
-                return spaceTrackpadMode ? "‹  trackpad  ›" : "space";
+                if (spaceTrackpadMode) return "‹  trackpad  ›";
+                return isTelexMode ? "space • VN" : "space • US";
             case "RETURN":
                 return returnLabel;
+            case "BACK_ABC":
+                return "ABC";
+            case "CLEAR_CLIP":
+                return "Xóa hết";
             default:
                 if (currentLayer == LAYER_ALPHA && code.length() == 1 && shiftState != SHIFT_OFF) {
                     return code.toUpperCase();
@@ -543,7 +776,7 @@ public class LiquidGlassKeyboardView extends View {
             case MotionEvent.ACTION_DOWN:
                 touchX = x;
                 touchY = y;
-                pressedKey = findKeyAt(x, y);
+                pressedKey = findTouchTarget(x, y);
                 activeAccents = null;
                 spaceTrackpadMode = false;
 
@@ -552,10 +785,10 @@ public class LiquidGlassKeyboardView extends View {
                     if ("DEL".equals(pressedKey.code)) {
                         if (listener != null) listener.onBackspace();
                         handler.postDelayed(repeatDeleteRunnable, 360);
-                    } else if ("SPACE".equals(pressedKey.code)) {
+                    } else if (viewMode == MODE_KEYBOARD && "SPACE".equals(pressedKey.code)) {
                         spaceStartX = x;
                         handler.postDelayed(longPressRunnable, 320);
-                    } else if (!pressedKey.isSpecial) {
+                    } else if (viewMode == MODE_KEYBOARD && !pressedKey.isSpecial) {
                         handler.postDelayed(longPressRunnable, 340);
                     }
                 }
@@ -584,7 +817,7 @@ public class LiquidGlassKeyboardView extends View {
                     invalidate();
                     return true;
                 }
-                KeyRect movedKey = findKeyAt(x, y);
+                KeyRect movedKey = findTouchTarget(x, y);
                 if (movedKey != pressedKey) {
                     handler.removeCallbacks(longPressRunnable);
                     handler.removeCallbacks(repeatDeleteRunnable);
@@ -604,7 +837,7 @@ public class LiquidGlassKeyboardView extends View {
                     listener.onKeyCommit(chosen);
                     if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
                 } else if (!spaceTrackpadMode && pressedKey != null && event.getActionMasked() == MotionEvent.ACTION_UP) {
-                    handleKeyRelease(pressedKey);
+                    handleTargetRelease(pressedKey);
                 }
 
                 pressedKey = null;
@@ -618,8 +851,44 @@ public class LiquidGlassKeyboardView extends View {
         return super.onTouchEvent(event);
     }
 
-    private void handleKeyRelease(KeyRect kr) {
+    private void handleTargetRelease(KeyRect kr) {
         String code = kr.code;
+        if ("BTN_EMOJI".equals(code)) {
+            viewMode = (viewMode == MODE_EMOJI) ? MODE_KEYBOARD : MODE_EMOJI;
+            layoutAll(getWidth(), getHeight());
+            return;
+        }
+        if ("BTN_CLIP".equals(code)) {
+            viewMode = (viewMode == MODE_CLIPBOARD) ? MODE_KEYBOARD : MODE_CLIPBOARD;
+            layoutAll(getWidth(), getHeight());
+            return;
+        }
+        if ("BTN_LANG".equals(code)) {
+            isTelexMode = !isTelexMode;
+            if (listener != null) listener.onToggleTelex(isTelexMode);
+            return;
+        }
+        if ("BACK_ABC".equals(code)) {
+            viewMode = MODE_KEYBOARD;
+            layoutAll(getWidth(), getHeight());
+            return;
+        }
+        if ("CLEAR_CLIP".equals(code)) {
+            if (listener != null) listener.onClearClipboard();
+            return;
+        }
+        if (code.startsWith("CLIP_")) {
+            int idx = Integer.parseInt(code.substring(5));
+            if (idx < clipboardHistory.size() && listener != null) {
+                listener.onKeyCommit(clipboardHistory.get(idx));
+            }
+            return;
+        }
+        if (viewMode == MODE_EMOJI && !"DEL".equals(code)) {
+            if (listener != null) listener.onKeyCommit(code);
+            return;
+        }
+
         switch (code) {
             case "SHIFT":
                 long now = System.currentTimeMillis();
@@ -627,11 +896,7 @@ public class LiquidGlassKeyboardView extends View {
                     shiftState = SHIFT_ONCE;
                     lastShiftTime = now;
                 } else if (shiftState == SHIFT_ONCE) {
-                    if (now - lastShiftTime < 350) {
-                        shiftState = SHIFT_CAPS;
-                    } else {
-                        shiftState = SHIFT_OFF;
-                    }
+                    shiftState = (now - lastShiftTime < 350) ? SHIFT_CAPS : SHIFT_OFF;
                 } else {
                     shiftState = SHIFT_OFF;
                 }
@@ -672,16 +937,18 @@ public class LiquidGlassKeyboardView extends View {
                     String out = (currentLayer == LAYER_ALPHA && shiftState != SHIFT_OFF)
                             ? code.toUpperCase() : code;
                     listener.onKeyCommit(out);
-                    if (shiftState == SHIFT_ONCE) {
-                        shiftState = SHIFT_OFF;
-                    }
+                    if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
                 }
                 break;
         }
     }
 
-    private KeyRect findKeyAt(float x, float y) {
-        for (KeyRect kr : keys) {
+    private KeyRect findTouchTarget(float x, float y) {
+        for (KeyRect tb : toolbarButtons) {
+            if (tb.rect.contains(x, y)) return tb;
+        }
+        List<KeyRect> list = (viewMode == MODE_KEYBOARD) ? keys : panelItems;
+        for (KeyRect kr : list) {
             if (kr.rect.contains(x, y)) return kr;
         }
         return null;
