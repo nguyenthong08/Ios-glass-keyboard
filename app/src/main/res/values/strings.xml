@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iOS Glass Keyboard</string>
+    <string name="ime_name">iOS Liquid Glass</string>
+    <string name="subtype_vi">Tiếng Việt (iOS Glass)</string>
+    <string name="subtype_en">English (iOS Glass)</string>
+</resources>

@@ -1,0 +1,2 @@
+-keep class com.liquidglass.keyboard.iOSKeyboardService { *; }
+-keep class com.liquidglass.keyboard.LiquidGlassKeyboardView { *; }
