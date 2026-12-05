@@ -151,13 +151,15 @@ public class iOSKeyboardService extends InputMethodService
         if (" ".equals(text)) {
             wordBuffer.setLength(0);
             long now = System.currentTimeMillis();
-            if (now - lastSpaceTime < 350) {
+            if (now - lastSpaceTime < 320) {
                 CharSequence before = ic.getTextBeforeCursor(2, 0);
                 if (before != null && before.length() == 2
                         && Character.isLetterOrDigit(before.charAt(0))
                         && before.charAt(1) == ' ') {
+                    ic.beginBatchEdit();
                     ic.deleteSurroundingText(1, 0);
                     ic.commitText(". ", 1);
+                    ic.endBatchEdit();
                     lastSpaceTime = 0L;
                     playClick(AudioManager.FX_KEYPRESS_SPACEBAR);
                     updateAutoShift();
@@ -184,8 +186,10 @@ public class iOSKeyboardService extends InputMethodService
                 String currentWord = wordBuffer.toString();
                 String transformed = TelexEngine.apply(currentWord, text.charAt(0));
                 if (transformed != null) {
+                    ic.beginBatchEdit();
                     ic.deleteSurroundingText(currentWord.length(), 0);
                     ic.commitText(transformed, 1);
+                    ic.endBatchEdit();
                     wordBuffer.setLength(0);
                     wordBuffer.append(transformed);
                     return;
@@ -298,7 +302,7 @@ public class iOSKeyboardService extends InputMethodService
         if (audioManager != null) {
             audioExecutor.execute(() -> {
                 try {
-                    audioManager.playSoundEffect(fx, 0.35f);
+                    audioManager.playSoundEffect(fx, 0.3f);
                 } catch (Exception ignored) {
                 }
             });

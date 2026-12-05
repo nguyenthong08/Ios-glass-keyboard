@@ -7,7 +7,6 @@ import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -101,6 +100,11 @@ public class LiquidGlassKeyboardView extends View {
     private final List<KeyRect> panelItems = new ArrayList<>();
     private List<String> clipboardHistory = new ArrayList<>();
 
+    // Multi-touch pointer tracking (zero allocation)
+    private static final int MAX_POINTERS = 5;
+    private final int[] pointerIds = {-1, -1, -1, -1, -1};
+    private final KeyRect[] pointerKeys = new KeyRect[MAX_POINTERS];
+
     private OnKeyboardActionListener listener;
 
     private int viewMode = MODE_KEYBOARD;
@@ -111,7 +115,6 @@ public class LiquidGlassKeyboardView extends View {
     private String returnLabel = "return";
 
     private KeyRect pressedKey = null;
-    private float touchX = -1f, touchY = -1f;
     private float spaceStartX = 0f;
     private boolean spaceTrackpadMode = false;
 
@@ -156,13 +159,11 @@ public class LiquidGlassKeyboardView extends View {
     private final Paint keyFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keySpecularPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keyShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint popupPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path iconPath = new Path();
 
-    // Pre-allocated geometry & cached shaders (zero allocation in onDraw)
     private final RectF containerRect = new RectF();
     private final RectF containerRimRect = new RectF();
     private final RectF tempBubbleRect = new RectF();
@@ -171,7 +172,6 @@ public class LiquidGlassKeyboardView extends View {
     private final RectF tempGlobeOval = new RectF();
     private Shader containerBgShader;
     private Shader containerRimShader;
-    private Shader touchGlowShader;
     private Shader activeToolbarShader;
 
     private Typeface sfLightTypeface;
@@ -200,7 +200,6 @@ public class LiquidGlassKeyboardView extends View {
         textPaint.setLetterSpacing(-0.025f);
         textPaint.setFontFeatureSettings("tnum");
 
-        // Pre-compute baseline offsets once
         offsetLightY = computeBaselineOffset(sfLightTypeface, 23.5f * density);
         offsetRegularY = computeBaselineOffset(sfRegularTypeface, 21f * density);
         offsetMediumY = computeBaselineOffset(sfMediumTypeface, 15f * density);
@@ -212,11 +211,6 @@ public class LiquidGlassKeyboardView extends View {
         iconPaint.setStrokeCap(Paint.Cap.ROUND);
         iconPaint.setStrokeJoin(Paint.Join.ROUND);
         iconPaint.setStrokeWidth(1.75f * density);
-
-        touchGlowShader = new RadialGradient(0, 0, 56f * density,
-                isDarkMode ? Color.argb(50, 255, 255, 255) : Color.argb(75, 255, 255, 255),
-                Color.TRANSPARENT, Shader.TileMode.CLAMP);
-        glowPaint.setShader(touchGlowShader);
 
         keyShadowPaint.setColor(isDarkMode ? Color.argb(75, 0, 0, 0) : Color.argb(38, 15, 23, 42));
     }
@@ -554,13 +548,7 @@ public class LiquidGlassKeyboardView extends View {
         if (viewMode == MODE_KEYBOARD) {
             for (int i = 0, n = keys.size(); i < n; i++) {
                 KeyRect kr = keys.get(i);
-                drawLiquidGlassKey(canvas, kr, kr == pressedKey);
-            }
-            if (pressedKey != null && touchX >= 0 && touchY >= 0) {
-                canvas.save();
-                canvas.translate(touchX, touchY);
-                canvas.drawCircle(0, 0, 56f * density, glowPaint);
-                canvas.restore();
+                drawLiquidGlassKey(canvas, kr, isKeyActive(kr));
             }
             if (activeAccents != null && activeAccents.length > 0) {
                 drawAccentPopup(canvas);
@@ -572,6 +560,14 @@ public class LiquidGlassKeyboardView extends View {
         } else if (viewMode == MODE_CLIPBOARD) {
             drawClipboardPanel(canvas);
         }
+    }
+
+    private boolean isKeyActive(KeyRect kr) {
+        if (kr == pressedKey) return true;
+        for (int i = 0; i < MAX_POINTERS; i++) {
+            if (pointerIds[i] != -1 && pointerKeys[i] == kr) return true;
+        }
+        return false;
     }
 
     private void drawToolbar(Canvas canvas) {
@@ -833,29 +829,67 @@ public class LiquidGlassKeyboardView extends View {
         }
     }
 
+    private void setPointerKey(int pointerId, KeyRect kr) {
+        for (int i = 0; i < MAX_POINTERS; i++) {
+            if (pointerIds[i] == pointerId || pointerIds[i] == -1) {
+                pointerIds[i] = pointerId;
+                pointerKeys[i] = kr;
+                return;
+            }
+        }
+    }
+
+    private KeyRect popPointerKey(int pointerId) {
+        for (int i = 0; i < MAX_POINTERS; i++) {
+            if (pointerIds[i] == pointerId) {
+                KeyRect kr = pointerKeys[i];
+                pointerIds[i] = -1;
+                pointerKeys[i] = null;
+                return kr;
+            }
+        }
+        return null;
+    }
+
+    private void clearAllPointers() {
+        for (int i = 0; i < MAX_POINTERS; i++) {
+            pointerIds[i] = -1;
+            pointerKeys[i] = null;
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        float x = event.getX();
-        float y = event.getY();
+        int action = event.getActionMasked();
+        int idx = event.getActionIndex();
+        int pointerId = event.getPointerId(idx);
+        float x = event.getX(idx);
+        float y = event.getY(idx);
 
-        switch (event.getActionMasked()) {
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
-                touchX = x;
-                touchY = y;
-                pressedKey = findTouchTarget(x, y);
+                clearAllPointers();
                 activeAccents = null;
                 spaceTrackpadMode = false;
+                // fall through to pointer down handling
+            case MotionEvent.ACTION_POINTER_DOWN:
+                handler.removeCallbacks(longPressRunnable);
+                handler.removeCallbacks(repeatDeleteRunnable);
 
-                if (pressedKey != null) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                    if ("DEL".equals(pressedKey.code)) {
+                KeyRect hit = findTouchTarget(x, y);
+                if (hit != null) {
+                    setPointerKey(pointerId, hit);
+                    pressedKey = hit;
+                    if ("DEL".equals(hit.code)) {
                         if (listener != null) listener.onBackspace();
                         handler.postDelayed(repeatDeleteRunnable, 320);
-                    } else if (viewMode == MODE_KEYBOARD && "SPACE".equals(pressedKey.code)) {
-                        spaceStartX = x;
-                        handler.postDelayed(longPressRunnable, 300);
-                    } else if (viewMode == MODE_KEYBOARD && !pressedKey.isSpecial) {
-                        handler.postDelayed(longPressRunnable, 320);
+                    } else if (action == MotionEvent.ACTION_DOWN) {
+                        if (viewMode == MODE_KEYBOARD && "SPACE".equals(hit.code)) {
+                            spaceStartX = x;
+                            handler.postDelayed(longPressRunnable, 300);
+                        } else if (viewMode == MODE_KEYBOARD && !hit.isSpecial) {
+                            handler.postDelayed(longPressRunnable, 320);
+                        }
                     }
                     invalidate();
                 }
@@ -863,7 +897,8 @@ public class LiquidGlassKeyboardView extends View {
 
             case MotionEvent.ACTION_MOVE:
                 if (spaceTrackpadMode && listener != null) {
-                    float dx = x - spaceStartX;
+                    float mx = event.getX(0);
+                    float dx = mx - spaceStartX;
                     float step = 18f * density;
                     if (Math.abs(dx) >= step) {
                         int delta = (int) (dx / step);
@@ -873,46 +908,52 @@ public class LiquidGlassKeyboardView extends View {
                     return true;
                 }
                 if (activeAccents != null) {
+                    float mx = event.getX(0);
                     float cellW = 34f * density;
                     float totalW = activeAccents.length * cellW + 12f * density;
                     float left = Math.max(8f * density, Math.min(getWidth() - totalW - 8f * density, accentPopupX - totalW / 2f));
-                    int idx = Math.max(0, Math.min(activeAccents.length - 1, (int) ((x - left - 6f * density) / cellW)));
-                    if (idx != selectedAccentIdx) {
-                        selectedAccentIdx = idx;
+                    int aIdx = Math.max(0, Math.min(activeAccents.length - 1, (int) ((mx - left - 6f * density) / cellW)));
+                    if (aIdx != selectedAccentIdx) {
+                        selectedAccentIdx = aIdx;
                         invalidate();
                     }
                     return true;
                 }
-                KeyRect movedKey = findTouchTarget(x, y);
-                if (movedKey != pressedKey) {
-                    touchX = x;
-                    touchY = y;
-                    handler.removeCallbacks(longPressRunnable);
-                    handler.removeCallbacks(repeatDeleteRunnable);
-                    pressedKey = movedKey;
-                    invalidate();
-                }
                 return true;
 
+            case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
                 handler.removeCallbacks(longPressRunnable);
                 handler.removeCallbacks(repeatDeleteRunnable);
 
+                KeyRect released = popPointerKey(pointerId);
                 if (activeAccents != null && listener != null) {
                     String chosen = activeAccents[selectedAccentIdx];
                     if (shiftState != SHIFT_OFF) chosen = chosen.toUpperCase();
                     listener.onKeyCommit(chosen);
                     if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
-                } else if (!spaceTrackpadMode && pressedKey != null && event.getActionMasked() == MotionEvent.ACTION_UP) {
-                    handleTargetRelease(pressedKey);
+                    activeAccents = null;
+                } else if (!spaceTrackpadMode && released != null) {
+                    handleTargetRelease(released);
                 }
 
+                if (action == MotionEvent.ACTION_UP) {
+                    clearAllPointers();
+                    pressedKey = null;
+                    spaceTrackpadMode = false;
+                } else if (pressedKey == released) {
+                    pressedKey = null;
+                }
+                invalidate();
+                return true;
+
+            case MotionEvent.ACTION_CANCEL:
+                handler.removeCallbacks(longPressRunnable);
+                handler.removeCallbacks(repeatDeleteRunnable);
+                clearAllPointers();
                 pressedKey = null;
                 activeAccents = null;
                 spaceTrackpadMode = false;
-                touchX = -1f;
-                touchY = -1f;
                 invalidate();
                 return true;
         }
@@ -1020,6 +1061,24 @@ public class LiquidGlassKeyboardView extends View {
         for (int i = 0, n = list.size(); i < n; i++) {
             KeyRect kr = list.get(i);
             if (kr.rect.contains(x, y)) return kr;
+        }
+        // Nearest-key snap in keyboard mode so fast taps in key gaps never drop letters
+        if (viewMode == MODE_KEYBOARD && y >= 42f * density && !keys.isEmpty()) {
+            KeyRect best = null;
+            float bestDist = Float.MAX_VALUE;
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                KeyRect kr = keys.get(i);
+                float dx = Math.max(0f, Math.max(kr.rect.left - x, x - kr.rect.right));
+                float dy = Math.max(0f, Math.max(kr.rect.top - y, y - kr.rect.bottom));
+                float d2 = dx * dx + dy * dy;
+                if (d2 < bestDist) {
+                    bestDist = d2;
+                    best = kr;
+                }
+            }
+            if (bestDist <= 28f * density * 28f * density) {
+                return best;
+            }
         }
         return null;
     }
