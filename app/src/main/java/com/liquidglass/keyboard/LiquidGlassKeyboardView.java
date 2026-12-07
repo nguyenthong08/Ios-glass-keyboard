@@ -36,6 +36,7 @@ public class LiquidGlassKeyboardView extends View {
     private static final int MODE_KEYBOARD = 0;
     private static final int MODE_EMOJI = 1;
     private static final int MODE_CLIPBOARD = 2;
+    private static final int MODE_NUMPAD = 3;
 
     private static final int LAYER_ALPHA = 0;
     private static final int LAYER_NUM = 1;
@@ -46,6 +47,7 @@ public class LiquidGlassKeyboardView extends View {
     private static final int SHIFT_CAPS = 2;
 
     private static final String[][] ALPHA_ROWS = {
+            {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
             {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
             {"a", "s", "d", "f", "g", "h", "j", "k", "l"},
             {"SHIFT", "z", "x", "c", "v", "b", "n", "m", "DEL"},
@@ -64,6 +66,14 @@ public class LiquidGlassKeyboardView extends View {
             {"_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"},
             {"123", ".", ",", "?", "!", "'", "DEL"},
             {"ABC", "GLOBE", "SPACE", "RETURN"}
+    };
+
+    private static final String[][] NUMPAD_ROWS = {
+            {"1", "2", "3"},
+            {"4", "5", "6"},
+            {"7", "8", "9"},
+            {".", "0", "DEL"},
+            {"RETURN"}
     };
 
     private static final String[] EMOJI_STICKERS = {
@@ -90,6 +100,7 @@ public class LiquidGlassKeyboardView extends View {
         final RectF rect = new RectF();
         final RectF shadowRect = new RectF();
         boolean isSpecial;
+        boolean isNumRow;
         Shader normalShader;
         Shader pressedShader;
         Shader rimShader;
@@ -100,7 +111,6 @@ public class LiquidGlassKeyboardView extends View {
     private final List<KeyRect> panelItems = new ArrayList<>();
     private List<String> clipboardHistory = new ArrayList<>();
 
-    // Multi-touch pointer tracking (zero allocation)
     private static final int MAX_POINTERS = 5;
     private final int[] pointerIds = {-1, -1, -1, -1, -1};
     private final KeyRect[] pointerKeys = new KeyRect[MAX_POINTERS];
@@ -111,6 +121,7 @@ public class LiquidGlassKeyboardView extends View {
     private int currentLayer = LAYER_ALPHA;
     private int shiftState = SHIFT_OFF;
     private boolean isTelexMode = true;
+    private boolean isLargeMode = false;
     private long lastShiftTime = 0L;
     private String returnLabel = "return";
 
@@ -178,7 +189,10 @@ public class LiquidGlassKeyboardView extends View {
     private Typeface sfRegularTypeface;
     private Typeface sfMediumTypeface;
     private float offsetLightY;
+    private float offsetLightLargeY;
     private float offsetRegularY;
+    private float offsetNumRowY;
+    private float offsetNumpadY;
     private float offsetMediumY;
     private float offsetBubbleY;
     private boolean isDarkMode;
@@ -200,8 +214,11 @@ public class LiquidGlassKeyboardView extends View {
         textPaint.setLetterSpacing(-0.025f);
         textPaint.setFontFeatureSettings("tnum");
 
-        offsetLightY = computeBaselineOffset(sfLightTypeface, 23.5f * density);
-        offsetRegularY = computeBaselineOffset(sfRegularTypeface, 21f * density);
+        offsetLightY = computeBaselineOffset(sfLightTypeface, 23f * density);
+        offsetLightLargeY = computeBaselineOffset(sfLightTypeface, 26f * density);
+        offsetRegularY = computeBaselineOffset(sfRegularTypeface, 20.5f * density);
+        offsetNumRowY = computeBaselineOffset(sfRegularTypeface, 18.5f * density);
+        offsetNumpadY = computeBaselineOffset(sfRegularTypeface, 28f * density);
         offsetMediumY = computeBaselineOffset(sfMediumTypeface, 15f * density);
         offsetBubbleY = computeBaselineOffset(sfRegularTypeface, 28f * density);
 
@@ -269,6 +286,23 @@ public class LiquidGlassKeyboardView extends View {
         }
     }
 
+    public void setInputLayoutMode(boolean isNumberInput, boolean isPassword) {
+        int targetMode = isNumberInput ? MODE_NUMPAD : MODE_KEYBOARD;
+        boolean changed = (this.viewMode != targetMode) || (this.isLargeMode != isPassword);
+        this.viewMode = targetMode;
+        this.isLargeMode = isPassword;
+        if (isNumberInput || isPassword) {
+            currentLayer = LAYER_ALPHA;
+        }
+        if (changed) {
+            requestLayout();
+            if (getWidth() > 0 && getHeight() > 0) {
+                layoutAll(getWidth(), getHeight());
+            }
+            invalidate();
+        }
+    }
+
     public void setClipboardHistory(List<String> history) {
         this.clipboardHistory = history != null ? new ArrayList<>(history) : new ArrayList<>();
         if (viewMode == MODE_CLIPBOARD && getWidth() > 0 && getHeight() > 0) {
@@ -290,8 +324,15 @@ public class LiquidGlassKeyboardView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int width = MeasureSpec.getSize(widthMeasureSpec);
-        int height = Math.round(296 * density);
-        setMeasuredDimension(width, height);
+        int dpHeight;
+        if (viewMode == MODE_NUMPAD) {
+            dpHeight = 312;
+        } else if (isLargeMode) {
+            dpHeight = 356;
+        } else {
+            dpHeight = 330;
+        }
+        setMeasuredDimension(width, Math.round(dpHeight * density));
     }
 
     @Override
@@ -366,6 +407,7 @@ public class LiquidGlassKeyboardView extends View {
 
     private void layoutToolbar(int w) {
         toolbarButtons.clear();
+        if (viewMode == MODE_NUMPAD) return;
         float padX = 10f * density;
         float top = 8f * density;
         float barH = 30f * density;
@@ -386,24 +428,37 @@ public class LiquidGlassKeyboardView extends View {
 
     private void layoutKeys(int w, int h) {
         keys.clear();
+        if (viewMode == MODE_NUMPAD) {
+            layoutNumpad(w, h);
+            return;
+        }
+
         String[][] rows = currentLayer == LAYER_ALPHA ? ALPHA_ROWS
                 : (currentLayer == LAYER_NUM ? NUM_ROWS : SYM_ROWS);
 
         float sidePad = 4f * density;
         float topPad = 46f * density;
         float bottomPad = 12f * density;
-        float rowGap = 10f * density;
+        float rowGap = 8f * density;
         float keyGap = 5.5f * density;
 
-        float usableH = h - topPad - bottomPad - rowGap * (rows.length - 1);
-        float rowH = usableH / rows.length;
+        boolean hasNumRow = (currentLayer == LAYER_ALPHA && rows.length == 5);
+        float numRowH = hasNumRow ? 36f * density : 0f;
+        float numRowSpace = hasNumRow ? (numRowH + rowGap) : 0f;
+        int mainRowCount = hasNumRow ? 4 : rows.length;
+
+        float usableH = h - topPad - bottomPad - numRowSpace - rowGap * (mainRowCount - 1);
+        float rowH = usableH / mainRowCount;
         float unitW = (w - sidePad * 2 - keyGap * 9) / 10f;
 
+        float currentY = topPad;
         for (int r = 0; r < rows.length; r++) {
             String[] row = rows[r];
-            float y = topPad + r * (rowH + rowGap);
+            float thisRowH = (hasNumRow && r == 0) ? numRowH : rowH;
+            boolean isBottomRow = (r == rows.length - 1);
+            boolean isShiftRow = (r == rows.length - 2);
 
-            if (r == 3) {
+            if (isBottomRow) {
                 float[] weights = {1.3f, 1.2f, 5.0f, 2.5f};
                 float totalGap = keyGap * (row.length - 1);
                 float availW = w - sidePad * 2 - totalGap;
@@ -413,12 +468,12 @@ public class LiquidGlassKeyboardView extends View {
                     KeyRect kr = new KeyRect();
                     kr.code = row[c];
                     kr.isSpecial = !"SPACE".equals(kr.code);
-                    kr.rect.set(x, y, x + kw, y + rowH);
+                    kr.rect.set(x, currentY, x + kw, currentY + thisRowH);
                     cacheKeyShaders(kr);
                     keys.add(kr);
                     x += kw + keyGap;
                 }
-            } else if (r == 2) {
+            } else if (isShiftRow) {
                 float specialW = unitW * 1.38f;
                 int midCount = row.length - 2;
                 float midTotalW = w - sidePad * 2 - specialW * 2 - keyGap * (row.length - 1);
@@ -429,7 +484,7 @@ public class LiquidGlassKeyboardView extends View {
                     KeyRect kr = new KeyRect();
                     kr.code = row[c];
                     kr.isSpecial = (c == 0 || c == row.length - 1);
-                    kr.rect.set(x, y, x + kw, y + rowH);
+                    kr.rect.set(x, currentY, x + kw, currentY + thisRowH);
                     cacheKeyShaders(kr);
                     keys.add(kr);
                     x += kw + keyGap;
@@ -441,10 +496,47 @@ public class LiquidGlassKeyboardView extends View {
                     KeyRect kr = new KeyRect();
                     kr.code = code;
                     kr.isSpecial = false;
-                    kr.rect.set(x, y, x + unitW, y + rowH);
+                    kr.isNumRow = (hasNumRow && r == 0);
+                    kr.rect.set(x, currentY, x + unitW, currentY + thisRowH);
                     cacheKeyShaders(kr);
                     keys.add(kr);
                     x += unitW + keyGap;
+                }
+            }
+            currentY += thisRowH + rowGap;
+        }
+    }
+
+    private void layoutNumpad(int w, int h) {
+        float sidePad = 10f * density;
+        float topPad = 12f * density;
+        float bottomPad = 14f * density;
+        float gap = 8f * density;
+
+        int rows = NUMPAD_ROWS.length;
+        float usableH = h - topPad - bottomPad - gap * (rows - 1);
+        float rowH = usableH / rows;
+        float colW = (w - sidePad * 2 - gap * 2) / 3f;
+
+        for (int r = 0; r < rows; r++) {
+            float y = topPad + r * (rowH + gap);
+            String[] row = NUMPAD_ROWS[r];
+            if (row.length == 1) {
+                KeyRect kr = new KeyRect();
+                kr.code = row[0];
+                kr.isSpecial = true;
+                kr.rect.set(sidePad, y, w - sidePad, y + rowH);
+                cacheKeyShaders(kr);
+                keys.add(kr);
+            } else {
+                for (int c = 0; c < row.length; c++) {
+                    KeyRect kr = new KeyRect();
+                    kr.code = row[c];
+                    kr.isSpecial = "DEL".equals(kr.code) || ".".equals(kr.code);
+                    float x = sidePad + c * (colW + gap);
+                    kr.rect.set(x, y, x + colW, y + rowH);
+                    cacheKeyShaders(kr);
+                    keys.add(kr);
                 }
             }
         }
@@ -543,17 +635,21 @@ public class LiquidGlassKeyboardView extends View {
         keySpecularPaint.setShader(containerRimShader);
         canvas.drawRoundRect(containerRimRect, containerRadius, containerRadius, keySpecularPaint);
 
-        drawToolbar(canvas);
+        if (viewMode != MODE_NUMPAD) {
+            drawToolbar(canvas);
+        }
 
-        if (viewMode == MODE_KEYBOARD) {
+        if (viewMode == MODE_KEYBOARD || viewMode == MODE_NUMPAD) {
             for (int i = 0, n = keys.size(); i < n; i++) {
                 KeyRect kr = keys.get(i);
                 drawLiquidGlassKey(canvas, kr, isKeyActive(kr));
             }
-            if (activeAccents != null && activeAccents.length > 0) {
-                drawAccentPopup(canvas);
-            } else if (pressedKey != null && !pressedKey.isSpecial && !"SPACE".equals(pressedKey.code)) {
-                drawKeyPreviewBubble(canvas, pressedKey);
+            if (viewMode == MODE_KEYBOARD) {
+                if (activeAccents != null && activeAccents.length > 0) {
+                    drawAccentPopup(canvas);
+                } else if (pressedKey != null && !pressedKey.isSpecial && !"SPACE".equals(pressedKey.code)) {
+                    drawKeyPreviewBubble(canvas, pressedKey);
+                }
             }
         } else if (viewMode == MODE_EMOJI) {
             drawEmojiPanel(canvas);
@@ -648,8 +744,9 @@ public class LiquidGlassKeyboardView extends View {
         RectF r = kr.rect;
         boolean isReturn = "RETURN".equals(kr.code);
         boolean isShiftActive = "SHIFT".equals(kr.code) && shiftState != SHIFT_OFF;
+        float rad = (viewMode == MODE_NUMPAD) ? 14f * density : keyRadius;
 
-        canvas.drawRoundRect(kr.shadowRect, keyRadius, keyRadius, keyShadowPaint);
+        canvas.drawRoundRect(kr.shadowRect, rad, rad, keyShadowPaint);
 
         if (isShiftActive) {
             keyFillPaint.setShader(null);
@@ -657,10 +754,10 @@ public class LiquidGlassKeyboardView extends View {
         } else {
             keyFillPaint.setShader(isPressed ? kr.pressedShader : kr.normalShader);
         }
-        canvas.drawRoundRect(r, keyRadius, keyRadius, keyFillPaint);
+        canvas.drawRoundRect(r, rad, rad, keyFillPaint);
 
         keySpecularPaint.setShader(kr.rimShader);
-        canvas.drawRoundRect(r, keyRadius, keyRadius, keySpecularPaint);
+        canvas.drawRoundRect(r, rad, rad, keySpecularPaint);
 
         int fgColor;
         if (isReturn) {
@@ -686,20 +783,29 @@ public class LiquidGlassKeyboardView extends View {
 
         String label = getDisplayLabel(kr.code);
         boolean isWord = label.length() > 1 && !"SPACE".equals(kr.code);
-        boolean isLowerAlpha = currentLayer == LAYER_ALPHA && !isWord && shiftState == SHIFT_OFF && !"SPACE".equals(kr.code);
+        boolean isLowerAlpha = currentLayer == LAYER_ALPHA && !isWord && !kr.isNumRow
+                && shiftState == SHIFT_OFF && !"SPACE".equals(kr.code);
 
         float offsetY;
-        if (isWord || "SPACE".equals(kr.code)) {
+        if (viewMode == MODE_NUMPAD && !isWord) {
+            textPaint.setTypeface(sfRegularTypeface);
+            textPaint.setTextSize(28f * density);
+            offsetY = offsetNumpadY;
+        } else if (isWord || "SPACE".equals(kr.code)) {
             textPaint.setTypeface(sfMediumTypeface);
-            textPaint.setTextSize(15f * density);
+            textPaint.setTextSize(viewMode == MODE_NUMPAD ? 17.5f * density : 15f * density);
             offsetY = offsetMediumY;
+        } else if (kr.isNumRow) {
+            textPaint.setTypeface(sfRegularTypeface);
+            textPaint.setTextSize(18.5f * density);
+            offsetY = offsetNumRowY;
         } else if (isLowerAlpha) {
             textPaint.setTypeface(sfLightTypeface);
-            textPaint.setTextSize(23.5f * density);
-            offsetY = offsetLightY;
+            textPaint.setTextSize(isLargeMode ? 26f * density : 23f * density);
+            offsetY = isLargeMode ? offsetLightLargeY : offsetLightY;
         } else {
             textPaint.setTypeface(sfRegularTypeface);
-            textPaint.setTextSize(21f * density);
+            textPaint.setTextSize(isLargeMode ? 23f * density : 20.5f * density);
             offsetY = offsetRegularY;
         }
 
@@ -764,7 +870,7 @@ public class LiquidGlassKeyboardView extends View {
         float bw = kr.rect.width() * 1.32f;
         float bh = kr.rect.height() * 1.25f;
         float cx = kr.rect.centerX();
-        float top = kr.rect.top - bh - 6f * density;
+        float top = Math.max(2f * density, kr.rect.top - bh - 6f * density);
         tempBubbleRect.set(cx - bw / 2f, top, cx + bw / 2f, top + bh);
 
         popupPaint.setColor(isDarkMode ? Color.argb(245, 78, 82, 92) : Color.argb(250, 255, 255, 255));
@@ -814,6 +920,7 @@ public class LiquidGlassKeyboardView extends View {
         switch (code) {
             case "SPACE":
                 if (spaceTrackpadMode) return "‹  trackpad  ›";
+                if (isLargeMode) return "space • Password";
                 return isTelexMode ? "space • VN" : "space • US";
             case "RETURN":
                 return returnLabel;
@@ -837,6 +944,8 @@ public class LiquidGlassKeyboardView extends View {
                 return;
             }
         }
+        pointerIds[0] = pointerId;
+        pointerKeys[0] = kr;
     }
 
     private KeyRect popPointerKey(int pointerId) {
@@ -871,7 +980,6 @@ public class LiquidGlassKeyboardView extends View {
                 clearAllPointers();
                 activeAccents = null;
                 spaceTrackpadMode = false;
-                // fall through to pointer down handling
             case MotionEvent.ACTION_POINTER_DOWN:
                 handler.removeCallbacks(longPressRunnable);
                 handler.removeCallbacks(repeatDeleteRunnable);
@@ -883,11 +991,11 @@ public class LiquidGlassKeyboardView extends View {
                     if ("DEL".equals(hit.code)) {
                         if (listener != null) listener.onBackspace();
                         handler.postDelayed(repeatDeleteRunnable, 320);
-                    } else if (action == MotionEvent.ACTION_DOWN) {
-                        if (viewMode == MODE_KEYBOARD && "SPACE".equals(hit.code)) {
+                    } else if (action == MotionEvent.ACTION_DOWN && viewMode == MODE_KEYBOARD) {
+                        if ("SPACE".equals(hit.code)) {
                             spaceStartX = x;
                             handler.postDelayed(longPressRunnable, 300);
-                        } else if (viewMode == MODE_KEYBOARD && !hit.isSpecial) {
+                        } else if (!hit.isSpecial && !hit.isNumRow) {
                             handler.postDelayed(longPressRunnable, 320);
                         }
                     }
@@ -1053,17 +1161,19 @@ public class LiquidGlassKeyboardView extends View {
     }
 
     private KeyRect findTouchTarget(float x, float y) {
-        for (int i = 0, n = toolbarButtons.size(); i < n; i++) {
-            KeyRect tb = toolbarButtons.get(i);
-            if (tb.rect.contains(x, y)) return tb;
+        if (viewMode != MODE_NUMPAD) {
+            for (int i = 0, n = toolbarButtons.size(); i < n; i++) {
+                KeyRect tb = toolbarButtons.get(i);
+                if (tb.rect.contains(x, y)) return tb;
+            }
         }
-        List<KeyRect> list = (viewMode == MODE_KEYBOARD) ? keys : panelItems;
+        List<KeyRect> list = (viewMode == MODE_KEYBOARD || viewMode == MODE_NUMPAD) ? keys : panelItems;
         for (int i = 0, n = list.size(); i < n; i++) {
             KeyRect kr = list.get(i);
             if (kr.rect.contains(x, y)) return kr;
         }
-        // Nearest-key snap in keyboard mode so fast taps in key gaps never drop letters
-        if (viewMode == MODE_KEYBOARD && y >= 42f * density && !keys.isEmpty()) {
+        if ((viewMode == MODE_KEYBOARD || viewMode == MODE_NUMPAD) && !keys.isEmpty()) {
+            if (viewMode == MODE_KEYBOARD && y < 42f * density) return null;
             KeyRect best = null;
             float bestDist = Float.MAX_VALUE;
             for (int i = 0, n = keys.size(); i < n; i++) {

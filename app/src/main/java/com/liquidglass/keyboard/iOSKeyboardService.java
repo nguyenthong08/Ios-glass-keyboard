@@ -34,7 +34,8 @@ public class iOSKeyboardService extends InputMethodService
     private final ExecutorService audioExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private boolean isTelexMode = true;
+    private boolean userTelexPref = true;
+    private boolean effectiveTelex = true;
     private long lastSpaceTime = 0L;
     private long lastSoundTime = 0L;
 
@@ -88,7 +89,7 @@ public class iOSKeyboardService extends InputMethodService
     public View onCreateInputView() {
         keyboardView = new LiquidGlassKeyboardView(this);
         keyboardView.setOnKeyboardActionListener(this);
-        keyboardView.setTelexMode(isTelexMode);
+        keyboardView.setTelexMode(effectiveTelex);
         keyboardView.setClipboardHistory(clipboardHistory);
 
         Window window = getWindow() != null ? getWindow().getWindow() : null;
@@ -125,9 +126,27 @@ public class iOSKeyboardService extends InputMethodService
         }
         keyboardView.setReturnLabel(returnLabel);
 
+        int inputClass = info.inputType & InputType.TYPE_MASK_CLASS;
+        int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
+
+        boolean isNumberInput = (inputClass == InputType.TYPE_CLASS_NUMBER
+                || inputClass == InputType.TYPE_CLASS_PHONE
+                || inputClass == InputType.TYPE_CLASS_DATETIME);
+
+        boolean isPassword = (inputClass == InputType.TYPE_CLASS_TEXT
+                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                || (inputClass == InputType.TYPE_CLASS_NUMBER
+                && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+
+        effectiveTelex = (!isPassword && !isNumberInput) && userTelexPref;
+        keyboardView.setTelexMode(effectiveTelex);
+        keyboardView.setInputLayoutMode(isNumberInput, isPassword);
+
         InputConnection ic = getCurrentInputConnection();
         boolean shouldCap = false;
-        if (ic != null && info.inputType != InputType.TYPE_NULL) {
+        if (!isPassword && !isNumberInput && ic != null && info.inputType != InputType.TYPE_NULL) {
             shouldCap = ic.getCursorCapsMode(info.inputType) != 0;
         }
         keyboardView.setAutoShift(shouldCap);
@@ -164,18 +183,21 @@ public class iOSKeyboardService extends InputMethodService
 
         playClick(AudioManager.FX_KEYPRESS_STANDARD);
 
-        if (isTelexMode && text.length() == 1 && Character.isLetter(text.charAt(0))) {
-            CharSequence beforeSeq = ic.getTextBeforeCursor(16, 0);
-            String before = beforeSeq != null ? beforeSeq.toString() : "";
-            String currentWord = extractTrailingWord(before);
-            if (!currentWord.isEmpty()) {
-                String transformed = TelexEngine.apply(currentWord, text.charAt(0));
-                if (transformed != null) {
-                    ic.beginBatchEdit();
-                    ic.deleteSurroundingText(currentWord.length(), 0);
-                    ic.commitText(transformed, 1);
-                    ic.endBatchEdit();
-                    return;
+        if (effectiveTelex && text.length() == 1) {
+            char ch = text.charAt(0);
+            if (isTelexTrigger(ch)) {
+                CharSequence beforeSeq = ic.getTextBeforeCursor(16, 0);
+                String before = beforeSeq != null ? beforeSeq.toString() : "";
+                String currentWord = extractTrailingWord(before);
+                if (!currentWord.isEmpty()) {
+                    String transformed = TelexEngine.apply(currentWord, ch);
+                    if (transformed != null) {
+                        ic.beginBatchEdit();
+                        ic.deleteSurroundingText(currentWord.length(), 0);
+                        ic.commitText(transformed, 1);
+                        ic.endBatchEdit();
+                        return;
+                    }
                 }
             }
             ic.commitText(text, 1);
@@ -183,12 +205,21 @@ public class iOSKeyboardService extends InputMethodService
         }
 
         ic.commitText(text, 1);
-        updateAutoShift();
+        if (".".equals(text) || "!".equals(text) || "?".equals(text)) {
+            updateAutoShift();
+        }
+    }
+
+    private boolean isTelexTrigger(char ch) {
+        char c = Character.toLowerCase(ch);
+        return c == 'a' || c == 'e' || c == 'o' || c == 'w' || c == 'd'
+                || c == 's' || c == 'f' || c == 'r' || c == 'x' || c == 'j' || c == 'z';
     }
 
     @Override
     public void onToggleTelex(boolean telex) {
-        this.isTelexMode = telex;
+        this.userTelexPref = telex;
+        this.effectiveTelex = telex;
     }
 
     @Override
@@ -307,7 +338,6 @@ public class iOSKeyboardService extends InputMethodService
             int len = word.length();
             if (len == 0) return null;
 
-            // 1. dd -> đ, đd -> dd
             if (low == 'd') {
                 char last = word.charAt(len - 1);
                 if (last == 'd') return word.substring(0, len - 1) + 'đ';
@@ -317,7 +347,6 @@ public class iOSKeyboardService extends InputMethodService
                 return null;
             }
 
-            // 2. Compound uo + w -> ươ (e.g., truong + w -> trương, nuoc + w -> nươc)
             if (low == 'w') {
                 for (int i = len - 1; i >= 1; i--) {
                     char c1 = word.charAt(i - 1);
@@ -336,7 +365,6 @@ public class iOSKeyboardService extends InputMethodService
                 }
             }
 
-            // 3. Vowel hat/breve/horn + undo on double press (â+a -> aa)
             if (low == 'a' || low == 'e' || low == 'o' || low == 'w') {
                 for (int i = len - 1; i >= 0; i--) {
                     char c = word.charAt(i);
@@ -356,7 +384,7 @@ public class iOSKeyboardService extends InputMethodService
                     } else if (low == 'o') {
                         if (base == 'o') nextChar = 'ô';
                         else if (base == 'ô') undoBase = 'o';
-                    } else { // w
+                    } else {
                         if (base == 'a') nextChar = 'ă';
                         else if (base == 'o') nextChar = 'ơ';
                         else if (base == 'u') nextChar = 'ư';
@@ -381,7 +409,6 @@ public class iOSKeyboardService extends InputMethodService
                 }
             }
 
-            // 4. Tone marks: s=1, f=2, r=3, x=4, j=5, z=0
             int targetTone = -1;
             if (low == 's') targetTone = 1;
             else if (low == 'f') targetTone = 2;
@@ -429,7 +456,6 @@ public class iOSKeyboardService extends InputMethodService
             if (vowelPositions.isEmpty()) return -1;
             if (vowelPositions.size() == 1) return vowelPositions.get(0);
 
-            // Iterate from end so ươ puts tone on ơ (e.g. người, trường, nước)
             for (int k = vowelPositions.size() - 1; k >= 0; k--) {
                 int pos = vowelPositions.get(k);
                 char base = getBaseChar(Character.toLowerCase(word.charAt(pos)));
