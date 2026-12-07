@@ -1,2 +1,4 @@
 -keep class com.liquidglass.keyboard.iOSKeyboardService { *; }
 -keep class com.liquidglass.keyboard.LiquidGlassKeyboardView { *; }
+-keep class com.liquidglass.keyboard.SettingsActivity { *; }
+-keep class com.liquidglass.keyboard.GifContentProvider { *; }

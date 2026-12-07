@@ -16,6 +16,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -26,11 +27,15 @@ public class LiquidGlassKeyboardView extends View {
     public interface OnKeyboardActionListener {
         void onKeyCommit(String text);
         void onBackspace();
+        void onDeleteWord();
         void onReturn();
         void onGlobe();
         void onMoveCursor(int delta);
         void onToggleTelex(boolean isTelex);
         void onClearClipboard();
+        void onSendGif(String text, int style);
+        String applyTelexToBuffer(String currentWord, char ch);
+        void onApplySuggestion(String word);
     }
 
     private static final int MODE_KEYBOARD = 0;
@@ -107,9 +112,12 @@ public class LiquidGlassKeyboardView extends View {
     }
 
     private final List<KeyRect> toolbarButtons = new ArrayList<>();
+    private final List<KeyRect> gifBarButtons = new ArrayList<>();
+    private final List<KeyRect> suggestionButtons = new ArrayList<>();
     private final List<KeyRect> keys = new ArrayList<>();
     private final List<KeyRect> panelItems = new ArrayList<>();
     private List<String> clipboardHistory = new ArrayList<>();
+    private String[] activeSuggestions = null;
 
     private static final int MAX_POINTERS = 5;
     private final int[] pointerIds = {-1, -1, -1, -1, -1};
@@ -122,12 +130,18 @@ public class LiquidGlassKeyboardView extends View {
     private int shiftState = SHIFT_OFF;
     private boolean isTelexMode = true;
     private boolean isLargeMode = false;
+    private boolean isGifBarOpen = false;
+    private boolean hapticEnabled = false;
+    private int glassAlpha = 215;
+    private final StringBuilder gifQuery = new StringBuilder();
     private long lastShiftTime = 0L;
-    private String returnLabel = "return";
+    private String returnLabel = "nhập";
 
     private KeyRect pressedKey = null;
     private float spaceStartX = 0f;
     private boolean spaceTrackpadMode = false;
+    private float delStartX = 0f;
+    private boolean delSwipeTriggered = false;
 
     private String[] activeAccents = null;
     private int selectedAccentIdx = 0;
@@ -138,8 +152,15 @@ public class LiquidGlassKeyboardView extends View {
     private final Runnable repeatDeleteRunnable = new Runnable() {
         @Override
         public void run() {
-            if (pressedKey != null && "DEL".equals(pressedKey.code) && listener != null) {
-                listener.onBackspace();
+            if (pressedKey != null && "DEL".equals(pressedKey.code) && !delSwipeTriggered) {
+                if (isGifBarOpen) {
+                    if (gifQuery.length() > 0) {
+                        gifQuery.deleteCharAt(gifQuery.length() - 1);
+                        invalidate();
+                    }
+                } else if (listener != null) {
+                    listener.onBackspace();
+                }
                 handler.postDelayed(this, 55);
             }
         }
@@ -214,13 +235,7 @@ public class LiquidGlassKeyboardView extends View {
         textPaint.setLetterSpacing(-0.025f);
         textPaint.setFontFeatureSettings("tnum");
 
-        offsetLightY = computeBaselineOffset(sfLightTypeface, 23f * density);
-        offsetLightLargeY = computeBaselineOffset(sfLightTypeface, 26f * density);
-        offsetRegularY = computeBaselineOffset(sfRegularTypeface, 20.5f * density);
-        offsetNumRowY = computeBaselineOffset(sfRegularTypeface, 18.5f * density);
-        offsetNumpadY = computeBaselineOffset(sfRegularTypeface, 28f * density);
-        offsetMediumY = computeBaselineOffset(sfMediumTypeface, 15f * density);
-        offsetBubbleY = computeBaselineOffset(sfRegularTypeface, 28f * density);
+        recomputeBaselineOffsets();
 
         keySpecularPaint.setStyle(Paint.Style.STROKE);
         keySpecularPaint.setStrokeWidth(1.1f * density);
@@ -232,6 +247,16 @@ public class LiquidGlassKeyboardView extends View {
         keyShadowPaint.setColor(isDarkMode ? Color.argb(75, 0, 0, 0) : Color.argb(38, 15, 23, 42));
     }
 
+    private void recomputeBaselineOffsets() {
+        offsetLightY = computeBaselineOffset(sfLightTypeface, 23f * density);
+        offsetLightLargeY = computeBaselineOffset(sfLightTypeface, 26f * density);
+        offsetRegularY = computeBaselineOffset(sfRegularTypeface, 20.5f * density);
+        offsetNumRowY = computeBaselineOffset(sfRegularTypeface, 21.5f * density);
+        offsetNumpadY = computeBaselineOffset(sfRegularTypeface, 28f * density);
+        offsetMediumY = computeBaselineOffset(sfMediumTypeface, 14.5f * density);
+        offsetBubbleY = computeBaselineOffset(sfRegularTypeface, 28f * density);
+    }
+
     private float computeBaselineOffset(Typeface tf, float sizePx) {
         textPaint.setTypeface(tf);
         textPaint.setTextSize(sizePx);
@@ -240,6 +265,17 @@ public class LiquidGlassKeyboardView extends View {
     }
 
     private void loadFonts(Context context) {
+        File custom = new File(context.getFilesDir(), "custom_font.ttf");
+        if (custom.exists()) {
+            try {
+                Typeface tf = Typeface.createFromFile(custom);
+                sfRegularTypeface = tf;
+                sfLightTypeface = tf;
+                sfMediumTypeface = tf;
+                return;
+            } catch (Exception ignored) {
+            }
+        }
         sfRegularTypeface = tryLoadAssetFont(context,
                 "fonts/SF-Pro-Display-Regular.ttf",
                 "fonts/SF-Pro-Text-Regular.ttf",
@@ -256,6 +292,21 @@ public class LiquidGlassKeyboardView extends View {
         if (sfRegularTypeface == null) sfRegularTypeface = Typeface.create("sans-serif", Typeface.NORMAL);
         if (sfLightTypeface == null) sfLightTypeface = Typeface.create("sans-serif-light", Typeface.NORMAL);
         if (sfMediumTypeface == null) sfMediumTypeface = Typeface.create("sans-serif", Typeface.NORMAL);
+    }
+
+    public void reloadCustomFont(Context context) {
+        loadFonts(context);
+        recomputeBaselineOffsets();
+    }
+
+    public void applyPreferences(int alpha, boolean haptic) {
+        boolean alphaChanged = (this.glassAlpha != alpha);
+        this.glassAlpha = Math.max(130, Math.min(250, alpha));
+        this.hapticEnabled = haptic;
+        if (alphaChanged && getWidth() > 0 && getHeight() > 0) {
+            rebuildContainerShaders(getWidth(), getHeight());
+            invalidate();
+        }
     }
 
     private Typeface tryLoadAssetFont(Context context, String... paths) {
@@ -286,6 +337,11 @@ public class LiquidGlassKeyboardView extends View {
         }
     }
 
+    public void setSuggestions(String[] suggestions) {
+        this.activeSuggestions = suggestions;
+        invalidate();
+    }
+
     public void setInputLayoutMode(boolean isNumberInput, boolean isPassword) {
         int targetMode = isNumberInput ? MODE_NUMPAD : MODE_KEYBOARD;
         boolean changed = (this.viewMode != targetMode) || (this.isLargeMode != isPassword);
@@ -293,6 +349,8 @@ public class LiquidGlassKeyboardView extends View {
         this.isLargeMode = isPassword;
         if (isNumberInput || isPassword) {
             currentLayer = LAYER_ALPHA;
+            isGifBarOpen = false;
+            activeSuggestions = null;
         }
         if (changed) {
             requestLayout();
@@ -321,16 +379,31 @@ public class LiquidGlassKeyboardView extends View {
         }
     }
 
+    public void cancelPendingTimers() {
+        handler.removeCallbacksAndMessages(null);
+        clearAllPointers();
+        pressedKey = null;
+        activeAccents = null;
+        spaceTrackpadMode = false;
+        delSwipeTriggered = false;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelPendingTimers();
+        super.onDetachedFromWindow();
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int width = MeasureSpec.getSize(widthMeasureSpec);
         int dpHeight;
         if (viewMode == MODE_NUMPAD) {
-            dpHeight = 312;
+            dpHeight = 316;
         } else if (isLargeMode) {
-            dpHeight = 356;
+            dpHeight = 372;
         } else {
-            dpHeight = 330;
+            dpHeight = 348;
         }
         setMeasuredDimension(width, Math.round(dpHeight * density));
     }
@@ -340,24 +413,27 @@ public class LiquidGlassKeyboardView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         containerRect.set(0, 0, w, h);
         containerRimRect.set(1, 1, w - 1, h - 1);
+        rebuildContainerShaders(w, h);
+        layoutAll(w, h);
+    }
 
-        int topBg = isDarkMode ? Color.argb(215, 28, 30, 36) : Color.argb(215, 226, 232, 242);
-        int botBg = isDarkMode ? Color.argb(232, 16, 18, 22) : Color.argb(230, 206, 214, 228);
+    private void rebuildContainerShaders(int w, int h) {
+        int a1 = glassAlpha;
+        int a2 = Math.min(255, glassAlpha + 18);
+        int topBg = isDarkMode ? Color.argb(a1, 28, 30, 36) : Color.argb(a1, 226, 232, 242);
+        int botBg = isDarkMode ? Color.argb(a2, 16, 18, 22) : Color.argb(a2, 206, 214, 228);
         containerBgShader = new LinearGradient(0, 0, 0, h, topBg, botBg, Shader.TileMode.CLAMP);
         containerRimShader = new LinearGradient(0, 0, 0, 8 * density,
                 isDarkMode ? Color.argb(90, 255, 255, 255) : Color.argb(190, 255, 255, 255),
                 Color.TRANSPARENT, Shader.TileMode.CLAMP);
-
         activeToolbarShader = new LinearGradient(0, 8 * density, 0, 38 * density,
                 Color.argb(225, 10, 132, 255), Color.argb(235, 0, 108, 240), Shader.TileMode.CLAMP);
-
-        layoutAll(w, h);
     }
 
     private void cacheKeyShaders(KeyRect kr) {
         RectF r = kr.rect;
         kr.shadowRect.set(r.left, r.top + 1.2f * density, r.right, r.bottom + 1.5f * density);
-        boolean isReturn = "RETURN".equals(kr.code);
+        boolean isReturn = "RETURN".equals(kr.code) || "GIF_STYLE_0".equals(kr.code);
 
         int nTop, nBot, pTop, pBot;
         if (isReturn) {
@@ -401,6 +477,8 @@ public class LiquidGlassKeyboardView extends View {
 
     private void layoutAll(int w, int h) {
         layoutToolbar(w);
+        layoutGifBar(w);
+        layoutSuggestionBar(w);
         layoutKeys(w, h);
         layoutPanels(w, h);
     }
@@ -408,14 +486,14 @@ public class LiquidGlassKeyboardView extends View {
     private void layoutToolbar(int w) {
         toolbarButtons.clear();
         if (viewMode == MODE_NUMPAD) return;
-        float padX = 10f * density;
+        float padX = 8f * density;
         float top = 8f * density;
         float barH = 30f * density;
-        float gap = 8f * density;
-        float btnW = (w - padX * 2 - gap * 2) / 3f;
+        float gap = 6f * density;
+        float btnW = (w - padX * 2 - gap * 3) / 4f;
 
-        String[] ids = {"BTN_EMOJI", "BTN_CLIP", "BTN_LANG"};
-        for (int i = 0; i < 3; i++) {
+        String[] ids = {"BTN_EMOJI", "BTN_GIF", "BTN_CLIP", "BTN_LANG"};
+        for (int i = 0; i < 4; i++) {
             KeyRect kr = new KeyRect();
             kr.code = ids[i];
             kr.isSpecial = true;
@@ -424,6 +502,73 @@ public class LiquidGlassKeyboardView extends View {
             cacheKeyShaders(kr);
             toolbarButtons.add(kr);
         }
+    }
+
+    private void layoutSuggestionBar(int w) {
+        suggestionButtons.clear();
+        if (viewMode == MODE_NUMPAD) return;
+        float padX = 8f * density;
+        float top = 8f * density;
+        float barH = 30f * density;
+        float gap = 6f * density;
+        float closeW = 34f * density;
+        float btnW = (w - padX * 2 - closeW - gap * 3) / 3f;
+
+        for (int i = 0; i < 3; i++) {
+            KeyRect kr = new KeyRect();
+            kr.code = "SUG_" + i;
+            kr.isSpecial = false;
+            float left = padX + i * (btnW + gap);
+            kr.rect.set(left, top, left + btnW, top + barH);
+            cacheKeyShaders(kr);
+            suggestionButtons.add(kr);
+        }
+        KeyRect close = new KeyRect();
+        close.code = "SUG_CLOSE";
+        close.isSpecial = true;
+        close.rect.set(w - padX - closeW, top, w - padX, top + barH);
+        cacheKeyShaders(close);
+        suggestionButtons.add(close);
+    }
+
+    private void layoutGifBar(int w) {
+        gifBarButtons.clear();
+        if (viewMode == MODE_NUMPAD) return;
+        float padX = 8f * density;
+        float top = 8f * density;
+        float barH = 30f * density;
+        float gap = 5f * density;
+
+        float closeW = 30f * density;
+        float styleW = 54f * density;
+        float inputW = w - padX * 2 - closeW - styleW * 3 - gap * 4;
+
+        float x = padX;
+        KeyRect input = new KeyRect();
+        input.code = "GIF_INPUT";
+        input.isSpecial = false;
+        input.rect.set(x, top, x + inputW, top + barH);
+        cacheKeyShaders(input);
+        gifBarButtons.add(input);
+        x += inputW + gap;
+
+        String[] styles = {"GIF_STYLE_0", "GIF_STYLE_1", "GIF_STYLE_2"};
+        for (String st : styles) {
+            KeyRect kr = new KeyRect();
+            kr.code = st;
+            kr.isSpecial = true;
+            kr.rect.set(x, top, x + styleW, top + barH);
+            cacheKeyShaders(kr);
+            gifBarButtons.add(kr);
+            x += styleW + gap;
+        }
+
+        KeyRect close = new KeyRect();
+        close.code = "GIF_CLOSE";
+        close.isSpecial = true;
+        close.rect.set(x, top, x + closeW, top + barH);
+        cacheKeyShaders(close);
+        gifBarButtons.add(close);
     }
 
     private void layoutKeys(int w, int h) {
@@ -443,7 +588,7 @@ public class LiquidGlassKeyboardView extends View {
         float keyGap = 5.5f * density;
 
         boolean hasNumRow = (currentLayer == LAYER_ALPHA && rows.length == 5);
-        float numRowH = hasNumRow ? 36f * density : 0f;
+        float numRowH = hasNumRow ? 46f * density : 0f;
         float numRowSpace = hasNumRow ? (numRowH + rowGap) : 0f;
         int mainRowCount = hasNumRow ? 4 : rows.length;
 
@@ -636,7 +781,13 @@ public class LiquidGlassKeyboardView extends View {
         canvas.drawRoundRect(containerRimRect, containerRadius, containerRadius, keySpecularPaint);
 
         if (viewMode != MODE_NUMPAD) {
-            drawToolbar(canvas);
+            if (isGifBarOpen) {
+                drawGifBar(canvas);
+            } else if (activeSuggestions != null && !isLargeMode && viewMode == MODE_KEYBOARD) {
+                drawSuggestionBar(canvas);
+            } else {
+                drawToolbar(canvas);
+            }
         }
 
         if (viewMode == MODE_KEYBOARD || viewMode == MODE_NUMPAD) {
@@ -666,9 +817,36 @@ public class LiquidGlassKeyboardView extends View {
         return false;
     }
 
+    private void drawSuggestionBar(Canvas canvas) {
+        textPaint.setTypeface(sfMediumTypeface);
+        textPaint.setTextSize(13f * density);
+        float dy = -((textPaint.ascent() + textPaint.descent()) / 2f);
+
+        for (int i = 0, n = suggestionButtons.size(); i < n; i++) {
+            KeyRect sb = suggestionButtons.get(i);
+            keyFillPaint.setShader(sb == pressedKey ? sb.pressedShader : sb.normalShader);
+            canvas.drawRoundRect(sb.rect, 15f * density, 15f * density, keyFillPaint);
+
+            keySpecularPaint.setShader(sb.rimShader);
+            canvas.drawRoundRect(sb.rect, 15f * density, 15f * density, keySpecularPaint);
+
+            String label = "";
+            if ("SUG_CLOSE".equals(sb.code)) {
+                label = "⚡";
+            } else {
+                int idx = Integer.parseInt(sb.code.substring(4));
+                if (activeSuggestions != null && idx < activeSuggestions.length && activeSuggestions[idx] != null) {
+                    label = activeSuggestions[idx];
+                }
+            }
+            textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(18, 20, 26));
+            canvas.drawText(label, sb.rect.centerX(), sb.rect.centerY() + dy, textPaint);
+        }
+    }
+
     private void drawToolbar(Canvas canvas) {
         textPaint.setTypeface(sfMediumTypeface);
-        textPaint.setTextSize(12.5f * density);
+        textPaint.setTextSize(11.5f * density);
         float toolbarOffsetY = -((textPaint.ascent() + textPaint.descent()) / 2f);
 
         for (int i = 0, n = toolbarButtons.size(); i < n; i++) {
@@ -682,12 +860,49 @@ public class LiquidGlassKeyboardView extends View {
             canvas.drawRoundRect(tb.rect, 15f * density, 15f * density, keySpecularPaint);
 
             String label;
-            if ("BTN_EMOJI".equals(tb.code)) label = "😊 Sticker";
-            else if ("BTN_CLIP".equals(tb.code)) label = "📋 Clipboard";
-            else label = isTelexMode ? "VN • Telex" : "EN • US";
+            if ("BTN_EMOJI".equals(tb.code)) label = "😊 Nhãn";
+            else if ("BTN_GIF".equals(tb.code)) label = "🎞️ GIF";
+            else if ("BTN_CLIP".equals(tb.code)) label = "📋 Nhớ tạm";
+            else label = isTelexMode ? "Việt" : "Anh";
 
             textPaint.setColor(active ? Color.WHITE : (isDarkMode ? Color.rgb(240, 242, 248) : Color.rgb(22, 24, 30)));
             canvas.drawText(label, tb.rect.centerX(), tb.rect.centerY() + toolbarOffsetY, textPaint);
+        }
+    }
+
+    private void drawGifBar(Canvas canvas) {
+        textPaint.setTypeface(sfMediumTypeface);
+        textPaint.setTextSize(11.5f * density);
+        float dy = -((textPaint.ascent() + textPaint.descent()) / 2f);
+
+        for (int i = 0, n = gifBarButtons.size(); i < n; i++) {
+            KeyRect gb = gifBarButtons.get(i);
+            keyFillPaint.setShader(gb == pressedKey ? gb.pressedShader : gb.normalShader);
+            canvas.drawRoundRect(gb.rect, 15f * density, 15f * density, keyFillPaint);
+
+            keySpecularPaint.setShader(gb.rimShader);
+            canvas.drawRoundRect(gb.rect, 15f * density, 15f * density, keySpecularPaint);
+
+            String label;
+            if ("GIF_INPUT".equals(gb.code)) {
+                label = gifQuery.length() == 0 ? "🔍 Gõ chữ tạo GIF..." : ("🔍 " + gifQuery);
+                textPaint.setColor(gifQuery.length() == 0
+                        ? (isDarkMode ? Color.argb(160, 220, 224, 232) : Color.argb(160, 40, 44, 52))
+                        : (isDarkMode ? Color.WHITE : Color.rgb(18, 20, 26)));
+            } else if ("GIF_STYLE_0".equals(gb.code)) {
+                label = "✨ Kính";
+                textPaint.setColor(Color.WHITE);
+            } else if ("GIF_STYLE_1".equals(gb.code)) {
+                label = "🔥 Nhảy";
+                textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(18, 20, 26));
+            } else if ("GIF_STYLE_2".equals(gb.code)) {
+                label = "💖 Tim";
+                textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(18, 20, 26));
+            } else {
+                label = "✕";
+                textPaint.setColor(isDarkMode ? Color.WHITE : Color.rgb(18, 20, 26));
+            }
+            canvas.drawText(label, gb.rect.centerX(), gb.rect.centerY() + dy, textPaint);
         }
     }
 
@@ -793,11 +1008,11 @@ public class LiquidGlassKeyboardView extends View {
             offsetY = offsetNumpadY;
         } else if (isWord || "SPACE".equals(kr.code)) {
             textPaint.setTypeface(sfMediumTypeface);
-            textPaint.setTextSize(viewMode == MODE_NUMPAD ? 17.5f * density : 15f * density);
+            textPaint.setTextSize(viewMode == MODE_NUMPAD ? 17.5f * density : 14.5f * density);
             offsetY = offsetMediumY;
         } else if (kr.isNumRow) {
             textPaint.setTypeface(sfRegularTypeface);
-            textPaint.setTextSize(18.5f * density);
+            textPaint.setTextSize(21.5f * density);
             offsetY = offsetNumRowY;
         } else if (isLowerAlpha) {
             textPaint.setTypeface(sfLightTypeface);
@@ -919,11 +1134,12 @@ public class LiquidGlassKeyboardView extends View {
     private String getDisplayLabel(String code) {
         switch (code) {
             case "SPACE":
-                if (spaceTrackpadMode) return "‹  trackpad  ›";
-                if (isLargeMode) return "space • Password";
-                return isTelexMode ? "space • VN" : "space • US";
+                if (spaceTrackpadMode) return "‹  con trỏ  ›";
+                if (isGifBarOpen) return "dấu cách (GIF)";
+                if (isLargeMode) return "dấu cách • Mật khẩu";
+                return isTelexMode ? "dấu cách • Việt" : "dấu cách • Anh";
             case "RETURN":
-                return returnLabel;
+                return isGifBarOpen ? "tạo GIF" : returnLabel;
             case "BACK_ABC":
                 return "ABC";
             case "CLEAR_CLIP":
@@ -980,6 +1196,7 @@ public class LiquidGlassKeyboardView extends View {
                 clearAllPointers();
                 activeAccents = null;
                 spaceTrackpadMode = false;
+                delSwipeTriggered = false;
             case MotionEvent.ACTION_POINTER_DOWN:
                 handler.removeCallbacks(longPressRunnable);
                 handler.removeCallbacks(repeatDeleteRunnable);
@@ -988,11 +1205,20 @@ public class LiquidGlassKeyboardView extends View {
                 if (hit != null) {
                     setPointerKey(pointerId, hit);
                     pressedKey = hit;
+                    if (hapticEnabled) {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    }
                     if ("DEL".equals(hit.code)) {
-                        if (listener != null) listener.onBackspace();
+                        delStartX = x;
+                        delSwipeTriggered = false;
+                        if (isGifBarOpen) {
+                            if (gifQuery.length() > 0) gifQuery.deleteCharAt(gifQuery.length() - 1);
+                        } else if (listener != null) {
+                            listener.onBackspace();
+                        }
                         handler.postDelayed(repeatDeleteRunnable, 320);
                     } else if (action == MotionEvent.ACTION_DOWN && viewMode == MODE_KEYBOARD) {
-                        if ("SPACE".equals(hit.code)) {
+                        if ("SPACE".equals(hit.code) && !isGifBarOpen) {
                             spaceStartX = x;
                             handler.postDelayed(longPressRunnable, 300);
                         } else if (!hit.isSpecial && !hit.isNumRow) {
@@ -1004,6 +1230,16 @@ public class LiquidGlassKeyboardView extends View {
                 return true;
 
             case MotionEvent.ACTION_MOVE:
+                if (pressedKey != null && "DEL".equals(pressedKey.code) && !delSwipeTriggered && !isGifBarOpen) {
+                    float mx = event.getX(0);
+                    if (delStartX - mx > 38f * density) {
+                        delSwipeTriggered = true;
+                        handler.removeCallbacks(repeatDeleteRunnable);
+                        if (listener != null) listener.onDeleteWord();
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                        return true;
+                    }
+                }
                 if (spaceTrackpadMode && listener != null) {
                     float mx = event.getX(0);
                     float dx = mx - spaceStartX;
@@ -1035,13 +1271,13 @@ public class LiquidGlassKeyboardView extends View {
                 handler.removeCallbacks(repeatDeleteRunnable);
 
                 KeyRect released = popPointerKey(pointerId);
-                if (activeAccents != null && listener != null) {
+                if (activeAccents != null) {
                     String chosen = activeAccents[selectedAccentIdx];
                     if (shiftState != SHIFT_OFF) chosen = chosen.toUpperCase();
-                    listener.onKeyCommit(chosen);
+                    commitTextTarget(chosen);
                     if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
                     activeAccents = null;
-                } else if (!spaceTrackpadMode && released != null) {
+                } else if (!spaceTrackpadMode && !delSwipeTriggered && released != null) {
                     handleTargetRelease(released);
                 }
 
@@ -1049,6 +1285,7 @@ public class LiquidGlassKeyboardView extends View {
                     clearAllPointers();
                     pressedKey = null;
                     spaceTrackpadMode = false;
+                    delSwipeTriggered = false;
                 } else if (pressedKey == released) {
                     pressedKey = null;
                 }
@@ -1062,17 +1299,74 @@ public class LiquidGlassKeyboardView extends View {
                 pressedKey = null;
                 activeAccents = null;
                 spaceTrackpadMode = false;
+                delSwipeTriggered = false;
                 invalidate();
                 return true;
         }
         return super.onTouchEvent(event);
     }
 
+    private void commitTextTarget(String out) {
+        if (isGifBarOpen) {
+            if (out.length() == 1 && Character.isLetter(out.charAt(0)) && listener != null && isTelexMode) {
+                int spaceIdx = gifQuery.lastIndexOf(" ");
+                String word = spaceIdx >= 0 ? gifQuery.substring(spaceIdx + 1) : gifQuery.toString();
+                if (!word.isEmpty()) {
+                    String res = listener.applyTelexToBuffer(word, out.charAt(0));
+                    if (res != null) {
+                        gifQuery.delete(spaceIdx + 1, gifQuery.length());
+                        gifQuery.append(res);
+                        return;
+                    }
+                }
+            }
+            if (gifQuery.length() < 24) {
+                gifQuery.append(out);
+            }
+        } else if (listener != null) {
+            listener.onKeyCommit(out);
+        }
+    }
+
     private void handleTargetRelease(KeyRect kr) {
         String code = kr.code;
+        if ("SUG_CLOSE".equals(code)) {
+            activeSuggestions = null;
+            return;
+        }
+        if (code.startsWith("SUG_")) {
+            int idx = Integer.parseInt(code.substring(4));
+            if (activeSuggestions != null && idx < activeSuggestions.length && activeSuggestions[idx] != null && listener != null) {
+                listener.onApplySuggestion(activeSuggestions[idx]);
+            }
+            return;
+        }
         if ("BTN_EMOJI".equals(code)) {
             viewMode = (viewMode == MODE_EMOJI) ? MODE_KEYBOARD : MODE_EMOJI;
             layoutAll(getWidth(), getHeight());
+            return;
+        }
+        if ("BTN_GIF".equals(code)) {
+            isGifBarOpen = true;
+            viewMode = MODE_KEYBOARD;
+            layoutAll(getWidth(), getHeight());
+            return;
+        }
+        if ("GIF_CLOSE".equals(code)) {
+            isGifBarOpen = false;
+            gifQuery.setLength(0);
+            return;
+        }
+        if ("GIF_INPUT".equals(code)) {
+            return;
+        }
+        if (code.startsWith("GIF_STYLE_")) {
+            int style = Integer.parseInt(code.substring(10));
+            if (listener != null) {
+                listener.onSendGif(gifQuery.toString(), style);
+            }
+            isGifBarOpen = false;
+            gifQuery.setLength(0);
             return;
         }
         if ("BTN_CLIP".equals(code)) {
@@ -1142,28 +1436,37 @@ public class LiquidGlassKeyboardView extends View {
                 break;
 
             case "RETURN":
-                if (listener != null) listener.onReturn();
+                if (isGifBarOpen) {
+                    if (listener != null) listener.onSendGif(gifQuery.toString(), MiniGifEncoder.STYLE_LIQUID_GLASS);
+                    isGifBarOpen = false;
+                    gifQuery.setLength(0);
+                } else if (listener != null) {
+                    listener.onReturn();
+                }
                 break;
 
             case "SPACE":
-                if (listener != null) listener.onKeyCommit(" ");
+                commitTextTarget(" ");
                 break;
 
             default:
-                if (listener != null) {
-                    String out = (currentLayer == LAYER_ALPHA && shiftState != SHIFT_OFF)
-                            ? code.toUpperCase() : code;
-                    listener.onKeyCommit(out);
-                    if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
-                }
+                String out = (currentLayer == LAYER_ALPHA && shiftState != SHIFT_OFF)
+                        ? code.toUpperCase() : code;
+                commitTextTarget(out);
+                if (shiftState == SHIFT_ONCE) shiftState = SHIFT_OFF;
                 break;
         }
     }
 
     private KeyRect findTouchTarget(float x, float y) {
         if (viewMode != MODE_NUMPAD) {
-            for (int i = 0, n = toolbarButtons.size(); i < n; i++) {
-                KeyRect tb = toolbarButtons.get(i);
+            List<KeyRect> bar;
+            if (isGifBarOpen) bar = gifBarButtons;
+            else if (activeSuggestions != null && !isLargeMode && viewMode == MODE_KEYBOARD) bar = suggestionButtons;
+            else bar = toolbarButtons;
+
+            for (int i = 0, n = bar.size(); i < n; i++) {
+                KeyRect tb = bar.get(i);
                 if (tb.rect.contains(x, y)) return tb;
             }
         }
